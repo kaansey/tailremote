@@ -1,6 +1,7 @@
 #include "Desktop.h"
 #include "CapturePolicy.h"
 #include "DesktopSync.h"
+#include "WindowCapturePolicy.h"
 #include "GraphicsCapture.h"
 #include "WgcTrayBridge.h"
 #include <d3d10.h>
@@ -417,6 +418,16 @@ bool Desktop::resizeOutput(int width, int height, std::string* err) {
 }
 
 bool Desktop::init(const Display& display, std::string* err, int targetWidth, int targetHeight, bool hdrOutput) {
+    if (display.windowViewOnly) {
+        if (!windowCaptureDesktopSafe() ||
+            !windowCaptureTargetValid(display.window, display.windowPid, display.windowThread)) {
+            if (err) *err = "Window no longer available";
+            return false;
+        }
+        viewOnlyWindow_ = display.window;
+        viewOnlyPid_ = display.windowPid;
+        viewOnlyThread_ = display.windowThread;
+    }
     bounds_ = display.bounds;
     displayName_ = display.name;
     monitorCapture_ = !display.window;
@@ -562,8 +573,9 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
         return initVideoProcessorFallback(w, h, &vpErr);
     };
     if (display.window) {
-        graphics_ = GraphicsCapture::create(monitor_, device_.Get(), display.window, false, false, err, nullptr, hdr_);
+        graphics_ = GraphicsCapture::create(monitor_, device_.Get(), display.window, false, false, err, nullptr, hdr_, display.windowViewOnly);
         if (!graphics_) return false;
+        if (display.windowViewOnly) firstWgcFrameBy_ = GetTickCount64() + 3000;
     } else if (isSecureDesktopActive()) {
         const auto sync = checkThreadInputDesktop();
         if (sync.mismatch) {

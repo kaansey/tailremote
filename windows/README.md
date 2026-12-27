@@ -26,3 +26,29 @@ ctest --test-dir "$env:LOCALAPPDATA\TailRemoteBuild\build-x64" -C Release --outp
 Pass `-HttpTests` to build `tailremote-http-test.exe` for the raw TCP HTTP contract suite in `tests/windows/test_http_contract.py`.
 
 To run the native Win32 panel UI smoke test in an interactive Windows session, run `tests/gui/windows_ui_smoke.ps1`.
+
+
+## Experimental single-window sessions (development only)
+
+This branch includes a development-only, view-only Windows Graphics Capture
+window session. Normal builds do **not** advertise window capture. Enable the
+CMake option `-DTAILREMOTE_EXPERIMENTAL_WINDOW_CAPTURE=ON` only for isolated
+Windows validation; the feature has not been built or tested on Windows yet.
+It requires an unlocked interactive Windows desktop and native WGC support.
+
+The authenticated window picker issues one-time, short-lived selection IDs,
+not raw HWNDs. The separate `/api/window-offer` route uses the selected WGC item
+and existing encoder/WebRTC pipeline; other windows and monitors are not
+substituted when capture fails. Resizing, closing, minimizing, or locking the
+selected window ends the session rather than attempting to recapture a changed
+HWND. Separate dialogs may need a new selection. The viewer has no keyboard,
+mouse, global shortcut, clipboard, file-transfer, or whole-system audio
+controls for this mode, and requests to switch its capture source are refused.
+
+Before enabling this option in a release, validate MSVC build and CTest with
+both option settings, then use an isolated Windows test host with two synthetic
+windows: assert all video belongs to the selected window across covering,
+minimizing, resizing, closing/reopening, and locking; verify rejected stale and
+cross-peer selection IDs, unauthorized access, audio/input/clipboard and
+display-switch requests; verify ordinary desktop streaming remains unchanged.
+No third-party capture dependencies are added.

@@ -3,12 +3,16 @@
 #include "I18n.h"
 #include "Service.h"
 #include "WinFs.h"
+#include "media/WindowCapturePolicy.h"
+#include "media/GraphicsCapture.h"
+#include <dwmapi.h>
 #include <objbase.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 
 namespace tv::host_detail {
 namespace {
@@ -89,7 +93,87 @@ RECT resolveDisplayBounds(const std::string& displayId) {
     if (!list.empty()) return list.front().bounds;
     return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
 }
+#if defined(TV_EXPERIMENTAL_WINDOW_CAPTURE)
+std::wstring windowTitle(HWND hwnd) {
+    wchar_t title[512]{};
+    const int n = GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+    return n > 0 ? std::wstring(title, static_cast<size_t>(n)) : std::wstring{};
+}
+
+bool eligibleWindow(HWND hwnd, DWORD pid, DWORD thread) {
+    if (!windowCaptureTargetValid(hwnd, pid, thread) || GetShellWindow() == hwnd ||
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return false;
+    DWORD cloaked = 0;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked) return false;
+    RECT rect{};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(rect)))) return false;
+    return rect.right - rect.left > 1 && rect.bottom - rect.top > 1;
+}
+
+BOOL CALLBACK collectWindows(HWND hwnd, LPARAM context) {
+    auto& found = *reinterpret_cast<std::vector<WindowChoice>*>(context);
+    if (found.size() >= 128) return FALSE;
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (!eligibleWindow(hwnd, pid, tid)) return TRUE;
+    auto title = windowTitle(hwnd);
+    if (!title.empty()) {
+        WindowChoice choice{};
+        if (!generateId(choice.id)) return FALSE;
+        choice.hwnd = hwnd; choice.pid = pid; choice.thread = tid; choice.title = std::move(title);
+        found.push_back(std::move(choice));
+    }
+    return TRUE;
+}
+
+std::optional<Display> selectWindow(const WindowChoice& choice, std::vector<Display> outputs) {
+    if (!windowCaptureDesktopSafe() || !eligibleWindow(choice.hwnd, choice.pid, choice.thread) ||
+        windowTitle(choice.hwnd) != choice.title) return std::nullopt;
+    RECT rect{};
+    if (FAILED(DwmGetWindowAttribute(choice.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(rect))))
+        return std::nullopt;
+    const auto monitor = MonitorFromWindow(choice.hwnd, MONITOR_DEFAULTTONULL);
+    if (!monitor) return std::nullopt;
+    auto chosen = std::find_if(outputs.begin(), outputs.end(), [&](const Display& d) {
+        if (d.monitor == monitor) return true;
+        DXGI_OUTPUT_DESC info{};
+        return d.output && SUCCEEDED(d.output->GetDesc(&info)) && info.Monitor == monitor;
+    });
+    if (chosen == outputs.end() || !chosen->adapter) return std::nullopt;
+    chosen->id = "window:" + choice.id;
+    chosen->window = choice.hwnd;
+    chosen->windowPid = choice.pid; chosen->windowThread = choice.thread;
+    chosen->windowViewOnly = true;
+    chosen->bounds = rect;
+    chosen->hdr = false;
+    return std::move(*chosen);
+}
+#endif
 } // namespace
+
+bool windowCaptureAvailable(const HostState& state) {
+#if defined(TV_EXPERIMENTAL_WINDOW_CAPTURE)
+    if (state.test || !windowCaptureDesktopSafe()) return false;
+    HRESULT initialized = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return false;
+    HSTRING_HEADER header{};
+    HSTRING name = nullptr;
+    auto className = RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureSession;
+    using Statics = ABI::Windows::Graphics::Capture::IGraphicsCaptureSessionStatics;
+    ComPtr<Statics> statics;
+    boolean supported = false;
+    const bool ready = SUCCEEDED(WindowsCreateStringReference(className, static_cast<UINT32>(wcslen(className)),
+                                      &header, &name)) &&
+        SUCCEEDED(RoGetActivationFactory(name, IID_PPV_ARGS(&statics))) && statics &&
+        SUCCEEDED(statics->IsSupported(&supported)) && supported;
+    statics.Reset();
+    if (SUCCEEDED(initialized)) RoUninitialize();
+    return ready;
+#else
+    (void)state;
+    return false;
+#endif
+}
 
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto& test = state.test;
@@ -134,10 +218,44 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     };
     srv.Get("/api/control-state", control);
     srv.Post("/api/control-state", control);
-    srv.Post("/api/offer", [&, isDirect, ownerOf](const Req& r, Res& res){
+    srv.Get("/api/windows", [&, isDirect, ownerOf](const Req& r, Res& res) {
+#if defined(TV_EXPERIMENTAL_WINDOW_CAPTURE)
+        if (!windowCaptureAvailable(state)) return replyError(res, "Window capture unavailable", 404);
+        const auto owner = ownerOf(r);
+        if (owner.empty() || (!isDirect && local(r))) return replyError(res, "Remote authentication required", 403);
+        std::vector<WindowChoice> found;
+        EnumWindows(collectWindows, reinterpret_cast<LPARAM>(&found));
+        if (!windowCaptureDesktopSafe()) return replyError(res, "Window capture unavailable", 404);
+        auto now = std::chrono::steady_clock::now();
+        auto doc = MutJsonDoc::object();
+        auto rows = doc.root().addArr("windows");
+        {
+            std::lock_guard lock(mutex);
+            if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token)))
+                return replyError(res, "Authentication required.", 401);
+            std::erase_if(state.windowChoices, [&](const WindowChoice& c) {
+                return now > c.deadline || (c.owner == owner && c.direct == isDirect);
+            });
+            if (state.windowChoices.size() + found.size() > 1024) return replyError(res, "Too many pending selections", 429);
+            for (auto& choice : found) {
+                rows.pushObj().set("id", choice.id).set("title", i18n::toUtf8(choice.title));
+                choice.owner = owner; choice.direct = isDirect;
+                choice.deadline = now + std::chrono::seconds(60);
+                state.windowChoices.push_back(std::move(choice));
+            }
+        }
+        res.set_header("Cache-Control", "no-store");
+        reply(res, doc);
+#else
+        replyError(res, "Window capture unavailable", 404);
+#endif
+    });
+    auto offerRoute = [&, isDirect, ownerOf](const Req& r, Res& res){
+        const bool windowMode = r.path == "/api/window-offer";
+        if (windowMode && !windowCaptureAvailable(state)) return replyError(res, "Window capture unavailable", 404);
         if (!test) state.updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
         if (!isDirect && !test && local(r)) return replyError(res, "Open TailRemote from another tailnet device", 403);
-        if (!test) wakeDisplay();
+        if (!test && !windowMode) wakeDisplay();
         auto offerDoc = parseBody(r.body);
         if (!offerDoc) return replyError(res, "Invalid JSON body", 400);
         auto offer = offerDoc.root();
@@ -151,9 +269,14 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         std::vector<std::string> hostIPs;
         if (!generateId(key, &idErr)) return replyError(res, idErr, 400);
         auto owner = ownerOf(r);
-        if (!offer["displayID"].isString()) return replyError(res, "Missing displayID", 400);
+        if (windowMode) {
+            if (!offer["windowId"].isString() || offer.str("windowId").empty() || offer["displayID"])
+                return replyError(res, "Select a window", 400);
+        } else if (offer["windowId"] || !offer["displayID"].isString()) {
+            return replyError(res, "Missing displayID or invalid window selection", 400);
+        }
         const auto displayID = offer.str("displayID");
-        const bool showCursor = offer.boolean("showCursor", false);
+        const bool showCursor = !windowMode && offer.boolean("showCursor", false);
         std::string clientId;
         if (offer["clientId"].isString()) {
             clientId = offer.str("clientId");
@@ -194,9 +317,25 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 }
             }
             auto outputs=available();
-            auto d=std::find_if(outputs.begin(),outputs.end(),[&](const auto& display){return display.id==displayID;});
-            if(d==outputs.end()) return replyError(res, "Display unavailable", 404);
-            targetDisplay = *d;
+            if (windowMode) {
+#if defined(TV_EXPERIMENTAL_WINDOW_CAPTURE)
+                auto choice = std::find_if(state.windowChoices.begin(), state.windowChoices.end(), [&](const WindowChoice& c) {
+                    return c.owner == owner && c.direct == isDirect && c.id == offer.str("windowId") &&
+                           c.deadline >= std::chrono::steady_clock::now();
+                });
+                if (choice == state.windowChoices.end()) return replyError(res, "Window selection expired; refresh list", 404);
+                auto selected = selectWindow(*choice, std::move(outputs));
+                state.windowChoices.erase(choice);
+                if (!selected) return replyError(res, "Window no longer available", 404);
+                targetDisplay = std::move(*selected);
+#else
+                return replyError(res, "Window capture unavailable", 404);
+#endif
+            } else {
+                auto d=std::find_if(outputs.begin(),outputs.end(),[&](const auto& display){return display.id==displayID;});
+                if(d==outputs.end()) return replyError(res, "Display unavailable", 404);
+                targetDisplay = *d;
+            }
         }
         // Construct Session outside `mutex`.
         std::shared_ptr<Session> session = std::make_shared<Session>(rtc, targetDisplay, fps, cap, showCursor);
@@ -232,7 +371,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             }
             return replyError(res, msg, 400);
         };
-        if (!isDirect && !test && reverseActive(dns, offer.boolean("switchDirection",false))) {
+        if (!windowMode && !isDirect && !test && reverseActive(dns, offer.boolean("switchDirection",false))) {
             std::lock_guard lock(mutex);
             sessions.erase(key);
             auto doc = MutJsonDoc::object();
@@ -261,9 +400,9 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 maxHeight = static_cast<int>(mh);
             }
         }
-        const bool hdr = offer.boolean("hdr", false);
+        const bool hdr = !windowMode && offer.boolean("hdr", false);
         std::string sdp, ansErr;
-        if (!session->answer(offer.str("sdp"), hostIPs, offer.boolean("audio",false), sdp, ansErr,
+        if (!session->answer(offer.str("sdp"), hostIPs, !windowMode && offer.boolean("audio",false), sdp, ansErr,
                              codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight, hdr)) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
@@ -296,8 +435,11 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         auto doc = MutJsonDoc::object();
         doc.root().set("sessionID", key)
                   .set("sdp", sdp);
+        if (windowMode) doc.root().set("viewOnly", true);
         reply(res, doc);
-    });
+    };
+    srv.Post("/api/offer", offerRoute);
+    srv.Post("/api/window-offer", offerRoute);
     auto sessionRoute = [&, ownerOf](const Req& r, Res& res) {
         std::shared_ptr<Session> session;
         std::vector<std::string> hostIPs;
@@ -323,6 +465,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             }
         }
         if (r.method == "DELETE") return replyEmpty(res);
+        if (session->isWindowViewOnly() && r.method == "POST")
+            return replyError(res, "Window mode is view-only", 403);
         if (r.method == "POST" && r.path.ends_with("/stream")) {
             const auto bodyDoc = parseBody(r.body);
             if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
@@ -387,6 +531,14 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!networkPath.empty()) doc.root().set("networkPath", networkPath);
         reply(res, doc);
     };
+    auto windowPeer = [&, ownerOf, isDirect](const Req& r) {
+        const auto owner = ownerOf(r);
+        std::lock_guard lock(mutex);
+        return std::any_of(sessions.begin(), sessions.end(), [&](const auto& entry) {
+            return entry.second.direct == isDirect && entry.second.owner == owner &&
+                entry.second.session->isWindowViewOnly();
+        });
+    };
     auto handleDropTarget = [&transfer](double normX, double normY, const std::string& displayId, Res& res) {
         if (!std::isfinite(normX) || !std::isfinite(normY)) {
             return replyError(res, "Supply finite x and y coordinates.", 400);
@@ -403,7 +555,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!probed.path.empty()) doc.root().set("path", probed.path);
         reply(res, doc);
     };
-    srv.Get("/api/drop-target", [handleDropTarget](const Req& r, Res& res){
+    srv.Get("/api/drop-target", [handleDropTarget, windowPeer](const Req& r, Res& res){
+        if (windowPeer(r)) return replyError(res, "Window mode is view-only", 403);
         double normX = 0.0, normY = 0.0;
         if (!parseFiniteDouble(r.get_param_value("x"), normX) ||
             !parseFiniteDouble(r.get_param_value("y"), normY)) {
@@ -411,7 +564,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         handleDropTarget(normX, normY, r.get_param_value("display"), res);
     });
-    srv.Post("/api/drop-target", [handleDropTarget](const Req& r, Res& res){
+    srv.Post("/api/drop-target", [handleDropTarget, windowPeer](const Req& r, Res& res){
+        if (windowPeer(r)) return replyError(res, "Window mode is view-only", 403);
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc || !bodyDoc.root().isObject()) return replyError(res, "Invalid JSON body", 400);
         auto body = bodyDoc.root();
@@ -421,12 +575,14 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         const std::string displayId = body["display"].isString() ? body.str("display") : "";
         handleDropTarget(body.num("x"), body.num("y"), displayId, res);
     });
-    srv.Get("/api/clipboard", [&](const Req&, Res& res){
+    srv.Get("/api/clipboard", [&, windowPeer](const Req& r, Res& res){
+        if (windowPeer(r)) return replyError(res, "Window mode is view-only", 403);
         auto doc = MutJsonDoc::object();
         doc.root().set("text", transfer.clipboardText());
         reply(res, doc);
     });
-    srv.Post("/api/clipboard", [&](const Req& r, Res& res){
+    srv.Post("/api/clipboard", [&, windowPeer](const Req& r, Res& res){
+        if (windowPeer(r)) return replyError(res, "Window mode is view-only", 403);
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
         auto body = bodyDoc.root();
@@ -471,7 +627,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         return replyError(res, "Expected clipboard text, html, or files", 400);
     });
-    srv.Post("/api/files/upload", [&](const Req& r, Res& res, const http::ContentReader& reader){
+    srv.Post("/api/files/upload", [&, windowPeer](const Req& r, Res& res, const http::ContentReader& reader){
+        if (windowPeer(r)) return replyError(res, "Window mode is view-only", 403);
         std::string filename = r.get_header_value("X-Filename");
         if (filename.empty()) filename = "file";
         std::string relativePath = r.get_header_value("X-Relative-Path");
@@ -547,7 +704,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                   .set("size", bytes);
         reply(res, doc);
     });
-    srv.Get("/api/files/download", [&](const Req& r, Res& res){
+    srv.Get("/api/files/download", [&, windowPeer](const Req& r, Res& res){
+        if (windowPeer(r)) return replyError(res, "Window mode is view-only", 403);
         auto token = r.get_param_value("token");
         auto opened = token.empty() ? std::nullopt : transfer.openDownload(token);
         if (!opened) return replyError(res, "File is no longer available.", 404);

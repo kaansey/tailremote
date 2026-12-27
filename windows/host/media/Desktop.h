@@ -30,6 +30,10 @@ struct Display {
     DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<IDXGIOutput1> output;
+    // Production single-window sessions are immutable and video-only.
+    bool windowViewOnly = false;
+    DWORD windowPid = 0;
+    DWORD windowThread = 0;
 };
 
 std::vector<Display> displays(std::string* err = nullptr);
@@ -110,6 +114,9 @@ private:
     std::wstring displayName_;
     LUID adapterLuid_{};
     bool monitorCapture_ = false;
+    HWND viewOnlyWindow_{};
+    DWORD viewOnlyPid_ = 0;
+    DWORD viewOnlyThread_ = 0;
     bool usingFallbackAdapter_ = false;
     bool gdiSecureFallback_ = false;
     bool softwareGdiFallback_ = false;

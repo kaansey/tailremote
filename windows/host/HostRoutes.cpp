@@ -293,6 +293,9 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                .set("screenRecording", !outputs.empty())
                .set("accessibility", true)
                .set("stylus", stylusSupported());
+        if (windowCaptureAvailable(state)) {
+            payload.addObj("windowCapture").set("supported", true).set("viewOnly", true).set("selection", "list");
+        }
         auto codecs = payload.addArr("codecs");
         if (rtc.hevcSupported()) codecs.push("H265");
         codecs.push("H264");

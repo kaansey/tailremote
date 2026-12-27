@@ -2,6 +2,7 @@
 #include "../media/MediaClock.h"
 #include "../media/CapturePolicy.h"
 #include "../media/DesktopSync.h"
+#include "../media/WindowCapturePolicy.h"
 #include "media_clock.h"
 #include <roapi.h>
 #include <algorithm>
@@ -94,6 +95,8 @@ VideoPipeline::VideoPipeline(Display display,
                 sync = syncThreadInputDesktopDetailed(&assignedDesk);
             }
             if (stop.stop_requested()) return ThreadExit::Stop;
+            if (currentDisplay.windowViewOnly && (!sync.attachedToInput || sync.isSecure ||
+                !windowCaptureDesktopSafe())) return ThreadExit::Fatal;
             if (!sync.attachedToInput && sync.lastError == ERROR_BUSY) {
                 std::lock_guard lock(stats->mutex);
                 stats->error = formatHr(HRESULT_FROM_WIN32(ERROR_BUSY), "Switch to secure desktop");
@@ -346,6 +349,11 @@ VideoPipeline::VideoPipeline(Display display,
                             lastCursorShape = shape;
                             if (onCursorShape) onCursorShape(shape);
                         }
+                        if (currentDisplay.windowViewOnly &&
+                            (res == CaptureResult::DesktopSwitch || res == CaptureResult::Recreate)) {
+                            iterFailed = true;
+                            break;
+                        }
                         if (res == CaptureResult::DesktopSwitch) {
                             return ThreadExit::DesktopSwitch;
                         }
@@ -511,6 +519,11 @@ VideoPipeline::VideoPipeline(Display display,
                     }
                 }
             }
+                if (currentDisplay.windowViewOnly && (iterFailed || recreateRequested || switchRequested)) {
+                    std::lock_guard lock(stats->mutex);
+                    stats->error = iterErr.empty() ? "Window changed or closed; select it again" : iterErr;
+                    return ThreadExit::Fatal;
+                }
                 if (iterFailed) {
                     if (checkThreadInputDesktop().mismatch) return ThreadExit::DesktopSwitch;
                     ++consecutiveErrors;
