@@ -45,7 +45,7 @@ bool Rtc::ensureHevcSupported() {
 
 Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCursor,
                  Input::InputSink inputSink, void* inputSinkCtx)
-    : rtc_(rtc), display_(std::move(display)), input_(display_.bounds, inputSink, inputSinkCtx),
+    : rtc_(rtc), display_(std::move(display)), windowViewOnly_(display_.windowViewOnly), input_(display_.bounds, inputSink, inputSinkCtx),
       fps_(fps), maxBitrate_(maxBitrate),
       maxBitrateLimit_(std::max(kMinBitrateBps, maxBitrate)),
       lastTargetBitrate_(std::min(kDefaultBweStartBps, std::max(kMinBitrateBps, maxBitrate))),
@@ -53,7 +53,7 @@ Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCu
     double width = display_.bounds.right - display_.bounds.left;
     double height = display_.bounds.bottom - display_.bounds.top;
     stats->captureFps.store(fps, std::memory_order_relaxed);
-    stats->showCursor.store(showCursor, std::memory_order_relaxed);
+    stats->showCursor.store(!windowViewOnly_ && showCursor, std::memory_order_relaxed);
     stats->maxBitrate = maxBitrate;
     startBitrate_ = std::clamp(int(width * height * fps * 0.06), 1500000, 16000000);
 
@@ -64,7 +64,7 @@ Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCu
     cfg.on_request_keyframe = &Session::onRequestKeyframeCb;
     cfg.on_target_bitrate = &Session::onTargetBitrateCb;
     cfg.on_datachannel_open = &Session::onDataChannelOpenCb;
-    textFocus_ = std::make_unique<TextFocusProbe>([this](const TextFocusFrame& frame) {
+    if (!windowViewOnly_) textFocus_ = std::make_unique<TextFocusProbe>([this](const TextFocusFrame& frame) {
         if (!closed_.load(std::memory_order_acquire) && connected_.load(std::memory_order_acquire))
             sendBinary(frame.data(), frame.size());
     });
@@ -163,6 +163,7 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     auto* self = static_cast<Session*>(ud);
     if (!data || len == 0 || self->closed_.load(std::memory_order_acquire)) return;
     self->peerEventCount_.fetch_add(1, std::memory_order_relaxed);
+    if (self->windowViewOnly_ && std::string_view(reinterpret_cast<const char*>(data), len) != "request-keyframe") return;
     if (data[0] >= 0x01 && data[0] <= 0x09) {
         self->input_.receiveBinary(data, len);
         if (self->textFocus_ &&
@@ -253,7 +254,7 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
 }
 
 void Session::syncAudioLocked(bool wantAudio) {
-    if (wantAudio) {
+    if (wantAudio && !windowViewOnly_) {
         if (!loopback_.running()) {
             loopback_.start([this](const uint8_t* opusData, size_t len, uint32_t rtpTs48k) {
                 if (closed_.load(std::memory_order_acquire) ||
@@ -271,6 +272,7 @@ bool Session::answer(const std::string& offer, const std::vector<std::string>& h
                      const std::string& codec, const std::string& preferredCodec, bool direct,
                      int hevcLevel, int maxWidth, int maxHeight, bool hdr) {
     std::lock_guard lock(negotiation_);
+    if (windowViewOnly_) audio = false;
     if (!transport_) {
         errOut = "Session is closed";
         return false;
@@ -346,6 +348,10 @@ bool Session::answer(const std::string& offer, const std::vector<std::string>& h
 
         tailrtc_stats_t st{};
         tailrtc_get_stats(transport_, &st);
+        if (windowViewOnly_ && st.audio_enabled) {
+            errOut = "Window offers must be video-only";
+            return false;
+        }
         negotiatedCodec_ = st.negotiated_codec;
         const VideoCodec encCodec = (negotiatedCodec_ == TAILRTC_CODEC_H265) ? VideoCodec::H265 : VideoCodec::H264;
         const H264Profile h264Profile = h264ProfileFromLevelId(st.negotiated_profile_level_id);
@@ -427,7 +433,7 @@ bool Session::updateStream(std::optional<int> fps, std::optional<int> cap, std::
         stats->maxSize.store((uint64_t(maxSize->width) << 32) | uint32_t(maxSize->height), std::memory_order_release);
         stats->forceKeyFrame.store(true, std::memory_order_release);
     }
-    if (showCursor) stats->showCursor.store(*showCursor, std::memory_order_relaxed);
+    if (showCursor) stats->showCursor.store(!windowViewOnly_ && *showCursor, std::memory_order_relaxed);
     const int nextFps = fps.value_or(fps_), nextCap = cap.value_or(maxBitrate_);
     if (fps_ != nextFps || maxBitrate_ != nextCap) configureStream(nextFps, nextCap);
     return true;
@@ -437,7 +443,7 @@ bool Session::switchDisplay(Display display, std::optional<int> fps, std::option
                             std::optional<bool> showCursor,
                             std::optional<std::string> expectedDisplayId) {
     std::lock_guard lock(negotiation_);
-    if (closed_.load(std::memory_order_acquire) || !rateConfigured_) return false;
+    if (windowViewOnly_ || display.windowViewOnly || closed_.load(std::memory_order_acquire) || !rateConfigured_) return false;
     if (expectedDisplayId && display_.id != *expectedDisplayId && display_.id != display.id) return true;
     VideoPipeline* vp = nullptr;
     {
@@ -459,7 +465,7 @@ bool Session::switchDisplay(Display display, std::optional<int> fps, std::option
                                              fitPolicy_.maxWidth, fitPolicy_.maxHeight);
     startBitrate_ = std::clamp(int(double(fitted.width) * double(fitted.height) * nextFps * 0.06), 1500000, 16000000);
     const bool rateChanged = (fps_ != nextFps || maxBitrate_ != nextCap || startBitrate_ != prevStartBitrate);
-    if (showCursor) stats->showCursor.store(*showCursor, std::memory_order_relaxed);
+    if (showCursor) stats->showCursor.store(!windowViewOnly_ && *showCursor, std::memory_order_relaxed);
     if (rateChanged) {
         configureStream(nextFps, nextCap);
     }
@@ -499,7 +505,7 @@ void Session::sendMessage(const std::string& text) {
 }
 
 void Session::sendBinary(const uint8_t* data, size_t len) {
-    if (!transport_ || !dcOpen_.load(std::memory_order_acquire) || !data || len == 0) return;
+    if (windowViewOnly_ || !transport_ || !dcOpen_.load(std::memory_order_acquire) || !data || len == 0) return;
     tailrtc_send_datachannel_binary(transport_, data, len);
 }
 

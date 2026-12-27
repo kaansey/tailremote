@@ -22,6 +22,14 @@ using Req = http::Request;
 using Res = http::Response;
 struct Active { std::string owner, clientId; std::vector<std::string> hostIPs; bool direct = false; std::shared_ptr<Session> session; };
 using SessionMap = tv::FlatMap<std::string, Active>;
+struct WindowChoice {
+    std::string id, owner;
+    bool direct = false;
+    HWND hwnd{};
+    DWORD pid = 0, thread = 0;
+    std::wstring title;
+    std::chrono::steady_clock::time_point deadline;
+};
 struct AuthFailures {
     tv::FlatMap<std::string, std::vector<std::chrono::steady_clock::time_point>> byPeer;
     void clear() {
@@ -50,6 +58,7 @@ struct HostState {
     Transfer transfer;
     updater::RemoteManager updaterMgr;
     SessionMap sessions;
+    std::vector<WindowChoice> windowChoices;
     bool restorePending = false;
     std::optional<std::chrono::steady_clock::time_point> idleSince;
     std::function<bool(const Req&)> local;
@@ -96,6 +105,7 @@ bool isDirectCookieValid(const Req& req, const std::string& token);
 void registerTailnetAuth(http::Server& server, HostState& state);
 void registerDirectAuth(http::Server& srv, HostState& state);
 void expireAuthFailures(HostState& state);
+bool windowCaptureAvailable(const HostState& state);
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state);
 void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state);
 void registerPeersRoute(http::Server& server, HostState& state, std::function<void()> onLocalRequest = {});

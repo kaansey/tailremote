@@ -593,7 +593,14 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                     for (const auto& s : targets) s->sendBinary(*event);
                 }
             }
-            if (ticks % 100 == 0) expireAuthFailures(state);
+            if (ticks % 100 == 0) {
+                expireAuthFailures(state);
+                std::lock_guard lock(mutex);
+                const auto now = Clock::now();
+                std::erase_if(state.windowChoices, [&](const WindowChoice& choice) {
+                    return choice.deadline <= now;
+                });
+            }
             bool online = false;
             {
                 std::lock_guard lock(mutex);

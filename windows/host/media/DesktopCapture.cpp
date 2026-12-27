@@ -2,6 +2,7 @@
 #include "MediaClock.h"
 #include "CapturePolicy.h"
 #include "DesktopSync.h"
+#include "WindowCapturePolicy.h"
 #include "GraphicsCapture.h"
 #include "WgcTrayBridge.h"
 
@@ -95,6 +96,44 @@ void Desktop::resetCachedCaptureState() {
 }
 
 CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::string* err) {
+    // A window session must never enter monitor bridge, DXGI or GDI fallback.
+    if (viewOnlyWindow_) {
+        auto safe = [&] {
+            return graphics_ && !graphics_->targetClosed() && windowCaptureDesktopSafe() &&
+                windowCaptureTargetValid(viewOnlyWindow_, viewOnlyPid_, viewOnlyThread_);
+        };
+        if (!graphics_ || !safe()) {
+            if (err) *err = "Window no longer available";
+            return CaptureResult::Error;
+        }
+        cursorEmbedded_ = false;
+        cursorShape_ = "default";
+        bool invalidFrame = false;
+        bool readErr = false;
+        if (!graphics_->read(timeout, [&](ID3D11Texture2D* texture, auto size) {
+            captureTimeNs_ = graphics_->captureTimeNs();
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            // Do not recreate the WGC item from a potentially recycled HWND.
+            // End this session on size change; the viewer can select it anew.
+            invalidFrame = !safe() || size.Width != bounds_.right - bounds_.left ||
+                size.Height != bounds_.bottom - bounds_.top ||
+                desc.Width != static_cast<UINT>(size.Width) ||
+                desc.Height != static_cast<UINT>(size.Height) || !convert(texture, err);
+        }, &readErr, err)) {
+            if (readErr || !safe() || (firstWgcFrameBy_ && GetTickCount64() >= firstWgcFrameBy_)) {
+                if (err && err->empty()) *err = "Window capture stopped or unavailable";
+                return CaptureResult::Error;
+            }
+            return CaptureResult::Timeout;
+        }
+        if (invalidFrame || !safe()) {
+            if (err && err->empty()) *err = "Window changed or closed; select it again";
+            return CaptureResult::Error;
+        }
+        firstWgcFrameBy_ = 0;
+        return CaptureResult::Frame;
+    }
     cursorShape_ = querySystemCursorShape();
     if (softwareGdiFallback_) {
         return captureSoftwareGdi(timeout, showCursor, err);

@@ -92,6 +92,8 @@ int tr_capture_remove_headless(const char *name);
 tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
                                 tr_frame_cb on_frame, void *userdata);
 
+tr_capture_t *tr_capture_create_window(int target_fps, tr_frame_cb on_frame, void *userdata);
+
 const char *tr_capture_startup_error(const tr_capture_t *cap);
 bool tr_capture_is_active(const tr_capture_t *cap);
 int tr_capture_start(tr_capture_t *cap);

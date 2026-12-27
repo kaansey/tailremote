@@ -239,6 +239,12 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_send_error(conn, 404, "Session closed", NULL, false);
             return;
         }
+        if (s->window_only) {
+            pthread_mutex_unlock(&host->mu);
+            tr_json_free(body);
+            tailhttp_send_error(conn, 403, "Window capture is view-only", NULL, false);
+            return;
+        }
         if (!wait_for_startup_locked(host, s)) {
             pthread_mutex_unlock(&host->mu);
             tr_json_free(body);
@@ -384,6 +390,12 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             pthread_mutex_unlock(&host->mu);
             tr_json_free(body);
             tailhttp_send_error(conn, 404, "Session closed", NULL, false);
+            return;
+        }
+        if (s->window_only) {
+            pthread_mutex_unlock(&host->mu);
+            tr_json_free(body);
+            tailhttp_send_error(conn, 403, "Window capture is view-only", NULL, false);
             return;
         }
         if (!wait_for_startup_locked(host, s)) {

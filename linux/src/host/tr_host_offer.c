@@ -1,4 +1,5 @@
 #include "tr_host_internal.h"
+#include "capture/tr_portal_session.h"
 #include "util/tr_curl.h"
 
 #include <stdio.h>
@@ -122,7 +123,40 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     const char *offer_sdp = tr_jv_str(tr_jv_get(body, "sdp"), NULL);
     const char *display_id = tr_jv_str(tr_jv_get(body, "displayId"),
         tr_jv_str(tr_jv_get(body, "displayID"), NULL));
-    if (!offer_sdp || !offer_sdp[0] || !display_id || !display_id[0]) {
+    bool window_only = strcmp(req->path, "/api/window-offer") == 0;
+    const tr_jv_t *window_id = tr_jv_get(body, "windowId");
+    if (window_only) {
+        pthread_mutex_lock(&host->mu);
+        bool unlocked = host->window_lock_known && !host->window_locked;
+        pthread_mutex_unlock(&host->mu);
+        if (!unlocked) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 409, "Window capture requires an unlocked monitored session", "session-locked", false);
+            return;
+        }
+        if (!tr_jv_is_str(window_id) || strcmp(tr_jv_str(window_id, ""), "portal") != 0 ||
+            tr_jv_get(body, "displayId") || tr_jv_get(body, "displayID")) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 400, "Window offer requires windowId portal only", NULL, false);
+            return;
+        }
+        if (tr_jv_bool(tr_jv_get(body, "audio"), false)) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 400, "Audio is not available in a window session", NULL, false);
+            return;
+        }
+        if (!tr_portal_supports_window()) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 409, "Window capture unavailable", NULL, false);
+            return;
+        }
+        display_id = "";
+    } else if (window_id) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400, "Use /api/window-offer for window capture", NULL, false);
+        return;
+    }
+    if (!offer_sdp || !offer_sdp[0] || (!window_only && (!display_id || !display_id[0]))) {
         tr_json_free(body);
         tailhttp_send_error(conn, 400, "Missing sdp or displayID", NULL, false);
         return;
@@ -141,10 +175,10 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tailhttp_send_error(conn, 400, "Invalid maxBitrateMbps", NULL, false);
         return;
     }
-    bool want_hdr = tr_jv_bool(tr_jv_get(body, "hdr"), false);
-    bool want_audio = tr_jv_bool(tr_jv_get(body, "audio"), false);
-    bool show_cursor = tr_jv_bool(tr_jv_get(body, "showCursor"), false);
-    bool switch_direction = tr_jv_bool(tr_jv_get(body, "switchDirection"), false);
+    bool want_hdr = !window_only && tr_jv_bool(tr_jv_get(body, "hdr"), false);
+    bool want_audio = !window_only && tr_jv_bool(tr_jv_get(body, "audio"), false);
+    bool show_cursor = !window_only && tr_jv_bool(tr_jv_get(body, "showCursor"), false);
+    bool switch_direction = !window_only && tr_jv_bool(tr_jv_get(body, "switchDirection"), false);
     char client_id[65] = {0};
     const char *raw_cid = tr_jv_str(tr_jv_get(body, "clientId"), NULL);
     if (raw_cid) {
@@ -269,8 +303,8 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
 
     /* Verify display exists */
     tr_display_t displays[TR_MAX_DISPLAYS];
-    int dcount = tr_capture_list_displays(displays, TR_MAX_DISPLAYS);
-    bool disp_found = false;
+    int dcount = window_only ? 0 : tr_capture_list_displays(displays, TR_MAX_DISPLAYS);
+    bool disp_found = window_only;
     for (int i = 0; i < dcount; ++i) {
         if (strcmp(displays[i].id, display_id) == 0) {
             disp_found = true;
@@ -343,6 +377,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         snprintf(s->host_ips[i], sizeof(s->host_ips[i]), "%s", host_ips[i]);
     }
     s->direct = is_direct_req;
+    s->window_only = window_only;
     s->fps = fps;
     s->max_bitrate_bps = max_bps;
     s->target_bitrate_bps = max_bps > 12000000u ? 12000000u : max_bps;
@@ -352,7 +387,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     s->created_ms = tr_host_now_ms();
     pthread_mutex_init(&s->media_mu, NULL);
     pthread_cond_init(&s->capture_idle, NULL);
-    tr_host_focus_start(s);
+    if (!window_only) tr_host_focus_start(s);
     atomic_init(&s->startup_failed, false);
     atomic_init(&s->force_idr, true);
     atomic_init(&s->connected, false);
@@ -363,9 +398,9 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     atomic_init(&s->pending_bitrate_dirty, false);
     atomic_init(&s->frames_encoded, 0);
     atomic_init(&s->disconnected_ms, 0);
-    s->input = tr_input_create_for_display(s->display_id);
+    if (!window_only) s->input = tr_input_create_for_display(s->display_id);
     tr_stylus_uinput_init(&s->stylus);
-    tr_stylus_uinput_set_display(&s->stylus, s->display_id);
+    if (!window_only) tr_stylus_uinput_set_display(&s->stylus, s->display_id);
 
     s->rtc = tr_host_create_rtc(s);
     if (!s->rtc) {
@@ -404,6 +439,12 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
 
     tailrtc_stats_t rstats;
     tailrtc_get_stats(s->rtc, &rstats);
+    if (window_only && rstats.audio_enabled) {
+        tr_host_teardown_session_resources(s);
+        release_pending_offer(host, offer_id);
+        tailhttp_send_error(conn, 400, "Window offers must be video-only", NULL, false);
+        return;
+    }
     s->codec = (rstats.negotiated_codec == TAILRTC_CODEC_H265) ? TR_CODEC_HEVC : TR_CODEC_H264;
     s->hdr_requested = want_hdr && s->codec == TR_CODEC_HEVC && rstats.negotiated_h265_profile_id == 2;
     s->capture_limits = (s->codec == TR_CODEC_HEVC)
@@ -426,7 +467,8 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     int displaced_count = 0;
     pthread_mutex_lock(&host->mu);
     stopping_now = host->stopping;
-    session_locked = host->session_locked;
+    session_locked = host->session_locked ||
+        (window_only && (!host->window_lock_known || host->window_locked));
     release_pending_offer_locked(host, offer_id, &offer_invalidated, &offer_replaced);
     if (is_direct_req &&
         ((!host->cfg.direct_mode && !host->direct_http) ||
@@ -504,6 +546,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     tr_jb_init(&jb, strlen(answer_sdp) + 128);
     tr_jb_obj_begin(&jb);
     tr_jb_kv_str(&jb, "sessionID", sid_copy);
+    if (window_only) tr_jb_kv_bool(&jb, "viewOnly", true);
     tr_jb_kv_str(&jb, "sdp", answer_sdp);
     tr_jb_obj_end(&jb);
     size_t jlen = 0;

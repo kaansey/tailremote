@@ -22,8 +22,8 @@ final class TailRTCBackend {
     }
 
     @MainActor
-    func makeSession() throws -> TailRTCSession {
-        try TailRTCSession(useSystemAudioCapture: useSystemAudioCapture)
+    func makeSession(windowOnly: Bool = false) throws -> TailRTCSession {
+        try TailRTCSession(useSystemAudioCapture: !windowOnly && useSystemAudioCapture)
     }
 }
 
@@ -517,6 +517,9 @@ final class TailRTCSession: @unchecked Sendable {
         tailrtc_set_media_clock(rtc, DispatchTime.now().uptimeNanoseconds)
         var stats = tailrtc_stats_t()
         tailrtc_get_stats(rtc, &stats)
+        guard !options.windowOnly || stats.audio_enabled == 0 else {
+            throw MediaError("Audio media is not allowed in window mode.")
+        }
 
         let negotiatedHEVC = (stats.negotiated_codec == TAILRTC_CODEC_H265)
         hdrNegotiated = options.hdr && negotiatedHEVC && stats.negotiated_h265_profile_id == 2

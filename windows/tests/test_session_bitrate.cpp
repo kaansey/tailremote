@@ -41,6 +41,11 @@ struct SessionBitrateTestAccess {
     static void onDataChannelMessage(Session& s, const uint8_t* data, size_t len) {
         Session::onDataChannelMessageCb(&s, data, len);
     }
+    static void testRequestAudio(Session& s) {
+        s.syncAudioLocked(true);
+        CHECK(!s.loopback_.running());
+        CHECK(!s.textFocus_);
+    }
     static void onDisconnected(Session& s) {
         Session::onDisconnectedCb(&s);
     }
@@ -143,6 +148,29 @@ int main() {
         // Destruction emits no duplicate releases.
         std::lock_guard lock(sink.m);
         CHECK(sink.events.empty());
+    }
+
+    // A window-only session cannot send input or switch to display capture, even for
+    // a malicious viewer that opens an input channel.
+    {
+        std::atomic<int> injected{0};
+        auto sink = [](void* ctx, UINT count, const INPUT*) {
+            static_cast<std::atomic<int>*>(ctx)->fetch_add(static_cast<int>(count));
+        };
+        auto display = makeTestDisplay();
+        display.windowViewOnly = true;
+        tv::Session s(rtc, display, 60, 25000000, true, sink, &injected);
+        CHECK(s.valid() && s.isWindowViewOnly());
+        CHECK(!s.stats->showCursor.load());
+        const uint8_t keyDown[] = {0x05u, 0u, 0u, 4u, 'K', 'e', 'y', 'A'};
+        const uint8_t btnDown[] = {0x02u, 0u, 0u, 0x00u, 0x80u, 0x00u, 0x80u, 0u, 0u, 0u, 0u};
+        tv::SessionBitrateTestAccess::onDataChannelMessage(s, keyDown, sizeof(keyDown));
+        tv::SessionBitrateTestAccess::onDataChannelMessage(s, btnDown, sizeof(btnDown));
+        CHECK(injected.load() == 0);
+        CHECK(!s.switchDisplay(makeTestDisplay(), std::nullopt, std::nullopt));
+        tv::SessionBitrateTestAccess::testRequestAudio(s);
+        tv::SessionBitrateTestAccess::onDisconnected(s);
+        CHECK(injected.load() == 0);
     }
 
     // 3. Session::answer advertises both IPv4 and IPv6 candidates on initial offer and renegotiation.

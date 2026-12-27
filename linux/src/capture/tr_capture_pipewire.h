@@ -117,6 +117,8 @@ const uint8_t *tr_pw_cursor_state_apply(tr_pw_cursor_state_t *cs,
                                         int32_t pos_x,
                                         int32_t pos_y);
 
+bool tr_capture_pw_is_active(const tr_capture_pw_t *pw);
+
 tr_capture_pw_t *tr_capture_pw_create(tr_portal_session_t *portal,
                                       int target_fps,
                                       bool dmabuf_disabled,

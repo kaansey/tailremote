@@ -9,6 +9,18 @@
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Stream contract failed at %d\n", __LINE__); exit(1); } } while (0)
 
 void test_portal_streams(void) {
+    tr_portal_stream_t window = {.node_id = 42, .source_type = TR_PORTAL_SRC_WINDOW};
+    CHECK(tr_portal_valid_window_stream(&window, 1));
+    CHECK(!tr_portal_valid_window_stream(&window, 0));
+    CHECK(!tr_portal_valid_window_stream(&window, 2));
+    CHECK(!tr_portal_valid_window_stream(NULL, 1));
+    window.source_type = 0;
+    CHECK(!tr_portal_valid_window_stream(&window, 1));
+    window.source_type = TR_PORTAL_SRC_MONITOR;
+    CHECK(!tr_portal_valid_window_stream(&window, 1));
+    window.source_type = TR_PORTAL_SRC_WINDOW;
+    window.node_id = 0;
+    CHECK(!tr_portal_valid_window_stream(&window, 1));
 #ifdef TAILREMOTE_HAS_SDBUS
     int fds[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);

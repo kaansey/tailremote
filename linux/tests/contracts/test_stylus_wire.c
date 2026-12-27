@@ -82,6 +82,7 @@ void tr_input_set_portal_session(tr_input_t *in, struct tr_portal_session *porta
 void tr_input_destroy(tr_input_t *in) { (void)in; }
 
 tr_capture_t *tr_capture_create(const char *display_id, int fps, tr_frame_cb cb, void *userdata) { (void)display_id; (void)fps; (void)cb; (void)userdata; return NULL; }
+tr_capture_t *tr_capture_create_window(int fps, tr_frame_cb cb, void *userdata) { return tr_capture_create(NULL, fps, cb, userdata); }
 void tr_capture_set_hdr(tr_capture_t *cap, bool hdr) { (void)cap; (void)hdr; }
 void tr_capture_set_show_cursor(tr_capture_t *cap, bool show_cursor) { (void)cap; (void)show_cursor; }
 void tr_capture_stop(tr_capture_t *cap) { (void)cap; }
@@ -105,6 +106,7 @@ void tr_audio_destroy(tr_audio_t *audio) { (void)audio; }
 uint64_t tr_host_now_ms(void) { return 0; }
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
 void tr_host_sync_sleep_inhibit(tr_host_t *host) { (void)host; }
+void tr_host_wake_reaper(tr_host_t *host) { (void)host; }
 
 void tailhttp_pacer_session_started(void) {}
 void tailhttp_pacer_session_ended(void) {}

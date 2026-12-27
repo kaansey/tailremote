@@ -2024,3 +2024,22 @@ body.touch-mode #viewer:has(#mouseDock:not([hidden]):not(.dock-hidden)) #transfe
     transition-delay: 0s !important;
   }
 }
+
+.windowViewer {
+  max-width: 76rem;
+  margin: 0 auto;
+  padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) 2rem max(1rem, env(safe-area-inset-left));
+}
+.windowViewer header, .windowViewer form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .75rem;
+  align-items: center;
+}
+.windowViewer header { justify-content: space-between; }
+.windowViewer h1 { font-size: 1.4rem; margin: .25rem 0; }
+.windowViewer p { color: var(--faint); }
+.windowViewer a, .windowPanelLink { color: var(--accent-ink); }
+.windowPanelLink { display: block; padding: .6rem; }
+.windowViewer select { max-width: 100%; }
+.windowViewer video { display: block; width: 100%; max-height: 72dvh; object-fit: contain; background: #000; margin-bottom: .75rem; }

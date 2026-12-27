@@ -23,6 +23,7 @@ bool tr_portal_wake_gnome(sd_bus *bus, const atomic_bool *cancel);
 #define TR_PORTAL_IFACE_SESS "org.freedesktop.portal.Session"
 
 #define TR_PORTAL_SRC_MONITOR    1u
+#define TR_PORTAL_SRC_WINDOW     2u
 #define TR_PORTAL_SRC_VIRTUAL    4u
 #define TR_PORTAL_TOKEN_MAX      512
 #define TR_PORTAL_MAX_CLOSED_CBS 16
@@ -55,6 +56,12 @@ typedef struct {
     tr_display_t display;
 } tr_portal_stream_t;
 
+/* Missing, mixed or multiple source types are not safe to share as a window. */
+static inline bool tr_portal_valid_window_stream(const tr_portal_stream_t *streams, size_t count) {
+    return count == 1 && streams && streams[0].node_id != 0 &&
+           streams[0].source_type == TR_PORTAL_SRC_WINDOW;
+}
+
 typedef struct {
     atomic_int refs;
     tr_portal_session_t *session;
@@ -69,6 +76,7 @@ struct tr_portal_session {
     pthread_mutex_t monitor_join_mu;
     atomic_bool open;
     bool is_virtual;
+    bool is_window;
     bool uses_mutter;
     bool uses_kde;
     bool revoked;

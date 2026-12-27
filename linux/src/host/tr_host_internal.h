@@ -51,6 +51,7 @@ typedef struct tr_session {
     char host_ips[8][64];
     size_t host_ip_count;
     bool direct;
+    bool window_only;
     int fps;
     uint32_t max_bitrate_bps;
     bool show_cursor;
@@ -111,6 +112,8 @@ void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhtt
 struct tr_host {
     struct tr_host_lock *lock_watch;
     bool session_locked;
+    bool window_lock_known;
+    bool window_locked;
     bool can_unlock;
     unsigned unlock_failures;
     uint64_t unlock_window_ms;

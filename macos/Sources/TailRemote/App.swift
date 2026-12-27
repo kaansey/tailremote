@@ -123,6 +123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return (entry.url, entry.name)
                 }
             },
+            permitsFileTransfer: { [host] address, direct in
+                await MainActor.run { !host.media.hasWindowViewer(address: address, direct: direct) }
+            },
             localKeyURL: localKeyURL
         )
         host.onDirectConfigChanged = { [server] config, done in

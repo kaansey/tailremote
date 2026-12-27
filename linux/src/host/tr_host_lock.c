@@ -24,20 +24,24 @@ struct tr_host_lock {
     int wake;
     pthread_t thread;
     bool started;
+    bool desktop_policy;
     atomic_bool stop;
 };
 
-static void set_locked(struct tr_host_lock *watch, bool locked) {
+static void set_lock_state(struct tr_host_lock *watch, bool known, bool locked) {
     tr_host_t *host = watch->host;
     tr_session_t *closed[TR_MAX_SESSIONS];
     int count = 0;
     pthread_mutex_lock(&host->mu);
-    bool changed = host->session_locked != locked;
-    host->session_locked = locked;
-    if (locked) {
+    bool changed = host->window_locked != locked || host->window_lock_known != known;
+    host->window_lock_known = known;
+    host->window_locked = locked;
+    if (watch->desktop_policy && known) host->session_locked = locked;
+    if (locked || !known) {
         for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
             tr_session_t *s = host->sessions[i];
-            if (s && tr_host_detach_session_locked(host, s)) closed[count++] = s;
+            if (s && (s->window_only || (watch->desktop_policy && known && locked)) &&
+                tr_host_detach_session_locked(host, s)) closed[count++] = s;
         }
     }
     tr_host_refresh_idle_inhibit_locked(host);
@@ -52,12 +56,19 @@ static void set_locked(struct tr_host_lock *watch, bool locked) {
     if (wake) tr_host_wake_reaper(host);
 }
 
+static void set_locked(struct tr_host_lock *watch, bool locked) {
+    set_lock_state(watch, true, locked);
+}
+
 static void read_locked(struct tr_host_lock *watch) {
     int value = 0;
     int r = sd_bus_get_property_trivial(watch->bus, "org.freedesktop.login1", watch->path,
                                       "org.freedesktop.login1.Session", "LockedHint", NULL, 'b', &value);
     if (r >= 0) set_locked(watch, value != 0);
-    else fprintf(stderr, "[logind] LockedHint Get: %s\n", strerror(-r));
+    else {
+        set_lock_state(watch, false, false);
+        fprintf(stderr, "[logind] LockedHint Get: %s\n", strerror(-r));
+    }
 }
 
 static int properties_changed(sd_bus_message *m, void *data, sd_bus_error *error) {
@@ -100,6 +111,7 @@ static void *watch_main(void *data) {
         };
         if (poll(fds, 2, -1) < 0 && errno != EINTR) break;
     }
+    if (!atomic_load(&watch->stop)) set_lock_state(watch, false, false);
     return NULL;
 }
 #endif
@@ -121,6 +133,9 @@ void tr_host_lock_stop(tr_host_t *host) {
     free(watch->path);
     free(watch);
     host->lock_watch = NULL;
+    pthread_mutex_lock(&host->mu);
+    host->window_lock_known = false;
+    pthread_mutex_unlock(&host->mu);
 #else
     (void)host;
 #endif
@@ -144,7 +159,7 @@ static bool session_blocks_capture_on_lock(void) {
 
 void tr_host_lock_start(tr_host_t *host) {
 #ifdef TAILREMOTE_HAS_SDBUS
-    if (!session_blocks_capture_on_lock()) return;
+    bool desktop_policy = session_blocks_capture_on_lock();
     char *session = NULL, *type = NULL;
     if (sd_uid_get_display(getuid(), &session) < 0) return;
     bool graphical = sd_session_get_type(session, &type) >= 0 && strcmp(type, "wayland") == 0;
@@ -153,6 +168,7 @@ void tr_host_lock_start(tr_host_t *host) {
     struct tr_host_lock *watch = calloc(1, sizeof(*watch));
     if (!watch) { free(session); return; }
     watch->host = host;
+    watch->desktop_policy = desktop_policy;
     watch->wake = -1;
     atomic_init(&watch->stop, false);
     host->lock_watch = watch;
@@ -177,6 +193,7 @@ void tr_host_lock_start(tr_host_t *host) {
         return;
     }
     watch->started = true;
+    if (!desktop_policy) return; /* No change to existing desktop/remote-unlock policy. */
     void *pam = dlopen("libpam.so.0", RTLD_NOW | RTLD_LOCAL);
     pthread_mutex_lock(&host->mu);
     host->can_unlock = pam && getuid() != 0 && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0 &&

@@ -73,6 +73,9 @@ uint32_t tr_portal_session_display_node(tr_portal_session_t *ps, char *id, size_
 void *tr_portal_session_create_route(tr_portal_session_t *ps, uint32_t node);
 tr_portal_session_t *tr_portal_session_open(bool show_cursor, tr_portal_startup_t *startup);
 tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor);
+bool tr_portal_supports_window(void);
+tr_portal_session_t *tr_portal_session_open_window(bool show_cursor, tr_portal_startup_t *startup);
+bool tr_portal_session_is_window(const tr_portal_session_t *ps);
 tr_portal_session_t *tr_portal_session_ref(tr_portal_session_t *ps);
 void tr_portal_session_unref(tr_portal_session_t *ps);
 void tr_portal_session_close(tr_portal_session_t *ps);

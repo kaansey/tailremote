@@ -151,6 +151,39 @@ class GraphicsCapture {
         }
     };
 
+    // Retain a selected item and observe its Closed event rather than opening a
+    // different window if Windows later recycles the HWND.
+    using IItemClosedHandler = ABI::Windows::Foundation::ITypedEventHandler<
+        ABI::Windows::Graphics::Capture::GraphicsCaptureItem*, IInspectable*>;
+    class ItemClosedHandler final : public IItemClosedHandler, public IAgileObject {
+        std::atomic<ULONG> refs_{1};
+    public:
+        std::atomic_bool closed{false};
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
+            *ppv = nullptr;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IItemClosedHandler))
+                *ppv = static_cast<IItemClosedHandler*>(this);
+            else if (riid == __uuidof(IAgileObject)) *ppv = static_cast<IAgileObject*>(this);
+            else return E_NOINTERFACE;
+            AddRef();
+            return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            ULONG n = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (!n) delete this;
+            return n;
+        }
+        HRESULT STDMETHODCALLTYPE Invoke(ICaptureItem*, IInspectable*) override {
+            closed.store(true, std::memory_order_release);
+            return S_OK;
+        }
+    };
+    ComPtr<ICaptureItem> selectedItem_;
+    ComPtr<ItemClosedHandler> closedHandler_;
+    EventRegistrationToken closedToken_{};
+    bool hasClosedToken_ = false;
     uint64_t captureTimeNs_ = 0;
     ComPtr<IFramePool> pool_;
     ComPtr<ICaptureSession> session_;
@@ -165,6 +198,12 @@ class GraphicsCapture {
     }
 
     void cleanup() noexcept {
+        if (selectedItem_ && hasClosedToken_) {
+            sehInvokeHr([&] { return selectedItem_->remove_Closed(closedToken_); });
+            hasClosedToken_ = false;
+        }
+        closedHandler_.Reset();
+        selectedItem_.Reset();
         if (pool_ && hasToken_) {
             IFramePool* rawPool = pool_.Get();
             const EventRegistrationToken token = frameArrivedToken_;
@@ -189,7 +228,7 @@ class GraphicsCapture {
     GraphicsCapture() = default;
 
     bool init(HMONITOR monitor, ID3D11Device* device, HWND window, bool showCursor, bool requireBorderless,
-              std::string* err, bool* unsupportedOut = nullptr, bool hdr = false) {
+              std::string* err, bool* unsupportedOut = nullptr, bool hdr = false, bool strictWindow = false) {
         if (unsupportedOut) *unsupportedOut = false;
         cursorEnabled_ = showCursor;
         auto fail = [&](const char* op, HRESULT hr) {
@@ -241,6 +280,16 @@ class GraphicsCapture {
         if (seh.caught) return failSeh("WGC create capture item", seh);
         hr = seh.hr;
         if (FAILED(hr) || !item) return fail("WGC create capture item", FAILED(hr) ? hr : E_FAIL);
+
+        if (strictWindow) {
+            if (!window) return fail("Window WGC item required", E_INVALIDARG);
+            selectedItem_ = item.get();
+            closedHandler_.Attach(new ItemClosedHandler());
+            seh = sehInvokeHr([&] { return item->add_Closed(closedHandler_.Get(), &closedToken_); });
+            if (seh.caught) return failSeh("WGC item Closed registration", seh);
+            if (FAILED(seh.hr)) return fail("WGC item Closed registration", seh.hr);
+            hasClosedToken_ = true;
+        }
 
         ComPtr<IDXGIDevice> dxgi;
         hr = device->QueryInterface(IID_PPV_ARGS(&dxgi));
@@ -332,7 +381,7 @@ class GraphicsCapture {
         seh = sehQueryInterface(session_.Get(), session3);
         if (seh.caught) return failSeh("WGC ICaptureSession3", seh);
         const bool hasBorderCtrl = SUCCEEDED(seh.hr) && session3;
-        if (requireBorderless && (!hasCursorCtrl || !hasBorderCtrl)) {
+        if ((strictWindow && !hasCursorCtrl) || (requireBorderless && (!hasCursorCtrl || !hasBorderCtrl))) {
             if (unsupportedOut) *unsupportedOut = true;
             if (err) *err = "WGC borderless cursor control unavailable";
             cleanup();
@@ -346,7 +395,7 @@ class GraphicsCapture {
             hr = seh.hr;
             if (FAILED(hr)) return fail("WGC IsCursorCaptureEnabled", hr);
         }
-        if (hasBorderCtrl) {
+        if (hasBorderCtrl && !strictWindow) {
             seh = sehInvokeHr([&] {
                 return session3->put_IsBorderRequired(FALSE);
             });
@@ -385,9 +434,9 @@ public:
     static std::unique_ptr<GraphicsCapture> create(HMONITOR monitor, ID3D11Device* device, HWND window = nullptr,
                                                    bool showCursor = false, bool requireBorderless = false,
                                                    std::string* err = nullptr, bool* unsupportedOut = nullptr,
-                                                   bool hdr = false) {
+                                                   bool hdr = false, bool strictWindow = false) {
         std::unique_ptr<GraphicsCapture> cap(new GraphicsCapture());
-        if (!cap->init(monitor, device, window, showCursor, requireBorderless, err, unsupportedOut, hdr)) return nullptr;
+        if (!cap->init(monitor, device, window, showCursor, requireBorderless, err, unsupportedOut, hdr, strictWindow)) return nullptr;
         return cap;
     }
 
@@ -402,6 +451,7 @@ public:
     }
 
     uint64_t captureTimeNs() const { return captureTimeNs_; }
+    bool targetClosed() const { return closedHandler_ && closedHandler_->closed.load(std::memory_order_acquire); }
 
     template<class F>
     bool read(unsigned timeout, F convert, bool* errorOut = nullptr, std::string* err = nullptr) {

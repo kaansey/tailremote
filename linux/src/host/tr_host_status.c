@@ -52,6 +52,7 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         cap_modes = pcaps.display_modes;
     }
 
+    bool window_capture = tr_portal_supports_window();
     bool launch_at_login = tr_panel_autostart_is_enabled();
     char device_id[64] = {0};
     bool has_device_id = !host->cfg.direct_mode &&
@@ -102,6 +103,13 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_bool(&jb, "displayModes", cap_modes);
     tr_jb_kv_bool(&jb, "virtualDisplays", cap_vdisp);
     tr_jb_kv_bool(&jb, "virtualDisplayDriverInstalled", cap_vdisp);
+    if (window_capture && host->window_lock_known && !host->window_locked && !host->session_locked) {
+        tr_jb_kv_obj_begin(&jb, "windowCapture");
+        tr_jb_kv_bool(&jb, "supported", true);
+        tr_jb_kv_bool(&jb, "viewOnly", true);
+        tr_jb_kv_str(&jb, "selection", "host-picker");
+        tr_jb_obj_end(&jb);
+    }
 
     tr_jb_kv_arr_begin(&jb, "sessions");
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {

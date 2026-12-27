@@ -59,6 +59,7 @@ bool tr_stylus_uinput_available(void) { return false; }
 bool tr_encoder_supports_hdr10(void) { return false; }
 bool tr_encoder_supports_hevc(void) { return false; }
 bool tr_capture_supports_virtual_display(void) { return false; }
+bool tr_portal_supports_window(void) { return false; }
 tr_portal_vdisp_caps_t tr_portal_detect_vdisp_caps(void) {
     tr_portal_vdisp_caps_t c = {0};
     return c;

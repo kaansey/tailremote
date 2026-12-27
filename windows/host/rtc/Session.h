@@ -50,6 +50,7 @@ public:
     Session(Rtc&, Display, int fps, int maxBitrate, bool showCursor = false,
             Input::InputSink inputSink = nullptr, void* inputSinkCtx = nullptr);
     ~Session();
+    bool isWindowViewOnly() const { return windowViewOnly_; }
     bool valid() const { return transport_ != nullptr; }
 
     bool updateStream(std::optional<int> fps, std::optional<int> maxBitrate,
@@ -88,6 +89,7 @@ private:
 
     Rtc& rtc_;
     Display display_;
+    const bool windowViewOnly_;
     Input input_;
     std::unique_ptr<TextFocusProbe> textFocus_;
     tailrtc_t* transport_ = nullptr;

@@ -25,6 +25,7 @@ enum {
     TR_PORTAL_PERSIST_REVOKE  = 2u,
     TR_PORTAL_STEP_TIMEOUT_MS = 10000,
     TR_PORTAL_START_TIMEOUT_MS = 60000,
+    TR_PORTAL_WINDOW_PICKER_TIMEOUT_MS = 60000,
 };
 
 bool tr_portal_token_path(char *out, size_t cap) {
@@ -252,14 +253,115 @@ static bool portal_call_and_wait(sd_bus *bus, sd_bus_message *call,
     return ok;
 }
 
+/* A compositor may show its consent dialog before returning the D-Bus
+ * method reply (Hyprland SelectSources), or before its Response signal (Start).
+ * Budget both phases together, and let the owner cancel either phase without
+ * waiting for a synchronous sd_bus_call to time out. Desktop requests retain
+ * their existing policy and cursor-mode negotiation. */
+typedef struct {
+    bool done;
+    int error;
+    sd_bus_message *reply;
+} portal_method_reply_t;
+
+static bool portal_cancelled(const tr_portal_startup_t *startup) {
+    return startup && startup->cancel && atomic_load(startup->cancel);
+}
+
+static bool wait_for_window_event(sd_bus *bus, const bool *done, int64_t deadline,
+                                  const tr_portal_startup_t *startup) {
+    while (!portal_cancelled(startup)) {
+        if (*done) return true;
+        int64_t remaining = deadline - mono_ms();
+        if (remaining <= 0) return false;
+        int r = sd_bus_process(bus, NULL);
+        if (r < 0) return false;
+        if (r > 0) continue;
+        r = sd_bus_wait(bus, (uint64_t)(remaining < 50 ? remaining : 50) * 1000ULL);
+        if (r < 0 && r != -EINTR) return false;
+    }
+    return false;
+}
+
+static int on_window_method_reply(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+    (void)error;
+    portal_method_reply_t *result = userdata;
+    result->error = sd_bus_message_get_errno(message);
+    result->reply = sd_bus_message_ref(message);
+    result->done = true;
+    return 0;
+}
+
+/* On cancellation the portal may still be inside a user-interactive method.
+ * Send Close without synchronously waiting on that same service; the private
+ * bus connection is flushed and then released on startup failure. */
+static void portal_close_pending(sd_bus *bus, const char *path, const char *iface) {
+    if (!path || !path[0]) return;
+    sd_bus_message *message = NULL;
+    if (sd_bus_message_new_method_call(bus, &message, TR_PORTAL_DEST, path, iface, "Close") >= 0) {
+        if (sd_bus_message_set_expect_reply(message, 0) >= 0)
+            (void)sd_bus_send(bus, message, NULL);
+        sd_bus_message_unref(message);
+        (void)sd_bus_flush(bus);
+    }
+}
+
+static bool portal_window_call_and_wait(sd_bus *bus, sd_bus_message *call,
+                                        const char *req_path, portal_resp_t *resp,
+                                        int timeout_ms, tr_portal_startup_t *startup) {
+    memset(resp, 0, sizeof(*resp));
+    if (portal_cancelled(startup)) return false;
+    int64_t deadline = mono_ms() + timeout_ms;
+    sd_bus_slot *signal_slot = NULL, *method_slot = NULL;
+    portal_method_reply_t method = {0};
+    char actual_path[256];
+    snprintf(actual_path, sizeof(actual_path), "%s", req_path);
+    bool ok = false;
+
+    if (sd_bus_match_signal(bus, &signal_slot, TR_PORTAL_DEST, req_path,
+                            TR_PORTAL_IFACE_REQ, "Response", on_portal_response, resp) < 0)
+        return false;
+    if (sd_bus_call_async(bus, &method_slot, call, on_window_method_reply, &method,
+                          (uint64_t)timeout_ms * 1000ULL) < 0)
+        goto done;
+    if (!wait_for_window_event(bus, &method.done, deadline, startup) || method.error)
+        goto done;
+    const char *path = NULL;
+    if (!method.reply || sd_bus_message_read(method.reply, "o", &path) <= 0 || !path)
+        goto done;
+    snprintf(actual_path, sizeof(actual_path), "%s", path);
+    if (strcmp(actual_path, req_path) != 0) {
+        signal_slot = sd_bus_slot_unref(signal_slot);
+        if (sd_bus_match_signal(bus, &signal_slot, TR_PORTAL_DEST, actual_path,
+                                TR_PORTAL_IFACE_REQ, "Response", on_portal_response, resp) < 0)
+            goto done;
+    }
+    ok = wait_for_window_event(bus, &resp->done, deadline, startup) && resp->response == 0;
+
+done:
+    sd_bus_slot_unref(method_slot);
+    sd_bus_slot_unref(signal_slot);
+    sd_bus_message_unref(method.reply);
+    if (!ok) {
+        const char *reason = portal_cancelled(startup) ? "cancelled" :
+                             resp->done ? "rejected" : method.error ? "failed" : "timed out";
+        if (startup) snprintf(startup->error, sizeof(startup->error), "%s %s (response %u)",
+                              sd_bus_message_get_member(call), reason, resp->response);
+        portal_close_pending(bus, actual_path, TR_PORTAL_IFACE_REQ);
+        fprintf(stderr, "[portal] Window %s: %s (%u)\n",
+                sd_bus_message_get_member(call), reason, resp->response);
+    }
+    return ok;
+}
+
 static bool portal_step_create_session(sd_bus *bus, char *handle_out, size_t handle_cap,
-                                       bool *rejected, tr_portal_startup_t *startup) {
+                                       bool *rejected, bool window, tr_portal_startup_t *startup) {
     char req_tok[64];
     char sess_tok[64];
     char req_path[256];
     uint64_t seq = 0;
     sd_bus_message *m = NULL;
-    if (!portal_new_request(bus, "tr_req", TR_PORTAL_IFACE_RD, "CreateSession",
+    if (!portal_new_request(bus, "tr_req", window ? TR_PORTAL_IFACE_SC : TR_PORTAL_IFACE_RD, "CreateSession",
                             req_tok, sizeof(req_tok), req_path, sizeof(req_path), &m, &seq)) {
         return false;
     }
@@ -273,10 +375,15 @@ static bool portal_step_create_session(sd_bus *bus, char *handle_out, size_t han
     }
 
     portal_resp_t resp;
-    bool ok = portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup);
+    bool ok = window
+        ? portal_window_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup)
+        : portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup);
     sd_bus_message_unref(m);
     *rejected = resp.done && resp.response == 2;
     if (!ok || resp.session_handle[0] == '\0') {
+        if (window && resp.session_handle[0])
+            portal_close_pending(bus, resp.session_handle, TR_PORTAL_IFACE_SESS);
+        free(resp.streams);
         return false;
     }
     snprintf(handle_out, handle_cap, "%s", resp.session_handle);
@@ -336,13 +443,21 @@ static bool portal_step_select_sources_mode(sd_bus *bus, const char *session_han
     }
 
     portal_resp_t resp;
-    bool ok = portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup);
+    bool ok = source_types == TR_PORTAL_SRC_WINDOW
+        ? portal_window_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_WINDOW_PICKER_TIMEOUT_MS, startup)
+        : portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup);
     sd_bus_message_unref(m);
+    free(resp.streams);
     return ok;
 }
 
 static bool portal_step_select_sources(sd_bus *bus, const char *session_handle,
                                        uint32_t source_types, bool show_cursor, tr_portal_startup_t *startup) {
+    /* The window picker is a one-shot consent request. Do not retry with
+     * another cursor mode if the person cancels or the picker times out. */
+    if (source_types == TR_PORTAL_SRC_WINDOW)
+        return portal_step_select_sources_mode(bus, session_handle, source_types,
+                                               TR_PORTAL_CURSOR_HIDDEN, startup);
     uint32_t modes = 0;
     int r = sd_bus_get_property_trivial(bus, TR_PORTAL_DEST, TR_PORTAL_PATH,
         TR_PORTAL_IFACE_SC, "AvailableCursorModes", NULL, 'u', &modes);
@@ -354,11 +469,11 @@ static bool portal_step_select_sources(sd_bus *bus, const char *session_handle,
     return portal_step_select_sources_mode(bus, session_handle, source_types, fallback, startup);
 }
 
-static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_resp_t *resp_out, tr_portal_startup_t *startup) {
+static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_resp_t *resp_out, bool window, tr_portal_startup_t *startup) {
     char req_tok[64];
     char req_path[256];
     sd_bus_message *m = NULL;
-    if (!portal_new_request(bus, "tr_start", TR_PORTAL_IFACE_RD, "Start",
+    if (!portal_new_request(bus, "tr_start", window ? TR_PORTAL_IFACE_SC : TR_PORTAL_IFACE_RD, "Start",
                             req_tok, sizeof(req_tok), req_path, sizeof(req_path), &m, NULL)) {
         return false;
     }
@@ -369,7 +484,9 @@ static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_re
         return false;
     }
 
-    bool ok = portal_call_and_wait(bus, m, req_path, resp_out, TR_PORTAL_START_TIMEOUT_MS, startup);
+    bool ok = window
+        ? portal_window_call_and_wait(bus, m, req_path, resp_out, TR_PORTAL_WINDOW_PICKER_TIMEOUT_MS, startup)
+        : portal_call_and_wait(bus, m, req_path, resp_out, TR_PORTAL_START_TIMEOUT_MS, startup);
     sd_bus_message_unref(m);
     if (!ok || !resp_out->stream_count) {
         free(resp_out->streams);
@@ -450,10 +567,11 @@ static bool kde_streams_support_eis(const tr_portal_stream_t *streams, size_t co
     return true;
 }
 
-static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virtual_display, tr_portal_startup_t *startup) {
+static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virtual_display, bool window, tr_portal_startup_t *startup) {
 #ifndef TAILREMOTE_HAS_SDBUS
     (void)show_cursor;
     (void)virtual_display;
+    (void)window;
     (void)startup;
     return NULL;
 #else
@@ -463,10 +581,11 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     }
 
     char saved_token[TR_PORTAL_TOKEN_MAX];
-    bool has_token = virtual_display
+    bool has_token = !window && (virtual_display
         ? tr_portal_virtual_token_load(saved_token, sizeof(saved_token))
-        : tr_portal_token_load(saved_token, sizeof(saved_token));
-    uint32_t source_types = virtual_display ? TR_PORTAL_SRC_VIRTUAL : TR_PORTAL_SRC_MONITOR;
+        : tr_portal_token_load(saved_token, sizeof(saved_token)));
+    uint32_t source_types = window ? TR_PORTAL_SRC_WINDOW :
+        (virtual_display ? TR_PORTAL_SRC_VIRTUAL : TR_PORTAL_SRC_MONITOR);
     char session_handle[256] = {0};
     portal_resp_t start_resp;
     memset(&start_resp, 0, sizeof(start_resp));
@@ -475,19 +594,27 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool rejected = false;
         session_handle[0] = '\0';
-        if (portal_step_create_session(bus, session_handle, sizeof(session_handle), &rejected, startup)) {
-            if (portal_step_select_devices(bus, session_handle, has_token ? saved_token : NULL, startup) &&
+        if (portal_step_create_session(bus, session_handle, sizeof(session_handle), &rejected, window, startup)) {
+            if ((window || portal_step_select_devices(bus, session_handle, has_token ? saved_token : NULL, startup)) &&
                 portal_step_select_sources(bus, session_handle, source_types, show_cursor, startup) &&
-                portal_step_start(bus, session_handle, &start_resp, startup)) {
-                ok = true;
-                break;
+                portal_step_start(bus, session_handle, &start_resp, window, startup)) {
+                if (window && !tr_portal_valid_window_stream(start_resp.streams, start_resp.stream_count)) {
+                    free(start_resp.streams);
+                    start_resp.streams = NULL;
+                    if (startup) snprintf(startup->error, sizeof(startup->error),
+                                          "Portal did not return exactly one confirmed window");
+                } else {
+                    ok = true;
+                    break;
+                }
             }
             rejected = start_resp.done && start_resp.response == 2;
-            (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
-                                     TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
+            if (window) portal_close_pending(bus, session_handle, TR_PORTAL_IFACE_SESS);
+            else (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
+                                          TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
         }
         const atomic_bool *cancel = startup ? startup->cancel : NULL;
-        if (attempt || (cancel && atomic_load(cancel))) break;
+        if (window || attempt || (cancel && atomic_load(cancel))) break;
         if (rejected && tr_portal_wake_gnome(bus, cancel)) {
             usleep(200000);
             if (startup) startup->error[0] = '\0';
@@ -507,7 +634,14 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         return NULL;
     }
 
-    if (start_resp.restore_token[0]) {
+    if (window && portal_cancelled(startup)) {
+        free(start_resp.streams);
+        portal_close_pending(bus, session_handle, TR_PORTAL_IFACE_SESS);
+        sd_bus_unref(bus);
+        return NULL;
+    }
+
+    if (!window && start_resp.restore_token[0]) {
         if (virtual_display) {
             (void)tr_portal_virtual_token_save(start_resp.restore_token);
         } else {
@@ -538,13 +672,14 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         sd_bus_unref(bus);
         return NULL;
     }
-    ps->base.ops = &tr_portal_sdbus_input_ops;
+    ps->base.ops = window ? NULL : &tr_portal_sdbus_input_ops;
     atomic_init(&ps->refcount, 1);
     pthread_mutex_init(&ps->mu, NULL);
     pthread_mutex_init(&ps->cb_mu, NULL);
     pthread_mutex_init(&ps->monitor_join_mu, NULL);
     atomic_init(&ps->open, true);
     ps->is_virtual = virtual_display;
+    ps->is_window = window;
     ps->uses_mutter = tr_portal_name_has_owner(bus, TR_MUTTER_REMOTE_DESKTOP, 0);
     ps->uses_kde = tr_portal_name_has_owner(bus, "org.freedesktop.impl.portal.desktop.kde", 0);
     atomic_init(&ps->monitor_stop, false);
@@ -577,8 +712,8 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
             tr_portal_session_unref(ps);
             return NULL;
         }
-    } else if (ps->uses_mutter ||
-               (ps->uses_kde && kde_streams_support_eis(ps->streams, ps->stream_count))) {
+    } else if (!window && (ps->uses_mutter ||
+               (ps->uses_kde && kde_streams_support_eis(ps->streams, ps->stream_count)))) {
         (void)tr_portal_eis_open(ps);
     }
     tr_portal_monitor_start(ps);
@@ -587,11 +722,38 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
 }
 
 tr_portal_session_t *tr_portal_session_open(bool show_cursor, tr_portal_startup_t *startup) {
-    return portal_session_open_impl(show_cursor, false, startup);
+    return portal_session_open_impl(show_cursor, false, false, startup);
 }
 
 tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor) {
-    return portal_session_open_impl(show_cursor, true, NULL);
+    return portal_session_open_impl(show_cursor, true, false, NULL);
+}
+
+bool tr_portal_supports_window(void) {
+#if defined(TAILREMOTE_HAS_SDBUS) && defined(TAILREMOTE_HAS_PIPEWIRE)
+    sd_bus *bus = NULL;
+    if (sd_bus_open_user(&bus) < 0 || !bus) return false;
+    sd_bus_set_method_call_timeout(bus, 1500000);
+    uint32_t types = 0, version = 0;
+    bool supported = sd_bus_get_property_trivial(bus, TR_PORTAL_DEST, TR_PORTAL_PATH,
+        TR_PORTAL_IFACE_SC, "AvailableSourceTypes", NULL, 'u', &types) >= 0 &&
+        (types & TR_PORTAL_SRC_WINDOW) != 0 &&
+        sd_bus_get_property_trivial(bus, TR_PORTAL_DEST, TR_PORTAL_PATH,
+        TR_PORTAL_IFACE_SC, "version", NULL, 'u', &version) >= 0 && version >= 3;
+    sd_bus_unref(bus);
+    return supported;
+#else
+    return false;
+#endif
+}
+
+tr_portal_session_t *tr_portal_session_open_window(bool show_cursor, tr_portal_startup_t *startup) {
+    if (!tr_portal_supports_window()) return NULL;
+    return portal_session_open_impl(show_cursor, false, true, startup);
+}
+
+bool tr_portal_session_is_window(const tr_portal_session_t *ps) {
+    return ps && ps->is_window;
 }
 
 tr_portal_session_t *tr_portal_session_ref(tr_portal_session_t *ps) {

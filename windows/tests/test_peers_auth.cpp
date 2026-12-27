@@ -156,6 +156,7 @@ int main() {
 
     registerTailnetAuth(mainSrv, state);
     registerPeersRoute(mainSrv, state);
+    registerSessionRoutes(mainSrv, false, state);
     mainSrv.Post("/api/settings", [&](const Req& r, Res& res) {
         if (!state.local(r)) return replyError(res, "Local settings required", 403);
         auto doc = MutJsonDoc::object();
@@ -169,6 +170,7 @@ int main() {
     CHECK(directPort > 0);
     registerDirectAuth(directSrv, state);
     registerPeersRoute(directSrv, state);
+    registerSessionRoutes(directSrv, true, state);
 
     SlowPeer slow;
     CHECK(slow.start());
@@ -192,6 +194,15 @@ int main() {
 
     int rc = 0;
     do {
+        // Window titles must not be available without the same authentication
+        // used by desktop sessions, regardless of build capability.
+        auto noTailnetAuth = rawRequest(mainPort, "GET", "/api/windows", state.net.authority);
+        auto noDirectAuth = rawRequest(directPort, "GET", "/api/windows", "127.0.0.1:" + std::to_string(directPort));
+        if (noTailnetAuth.status != 403 || noDirectAuth.status != 401) {
+            std::fprintf(stderr, "FAIL: unauthorized window list status=%d/%d\n",
+                         noTailnetAuth.status, noDirectAuth.status);
+            rc = 1; break;
+        }
         std::atomic<int> successes{0};
         std::vector<std::thread> callers;
         for (int i = 0; i < 8; ++i) callers.emplace_back([&] {
