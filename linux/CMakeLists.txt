@@ -589,7 +589,7 @@ if(BUILD_TESTING)
     add_test(NAME test_portal_gnome COMMAND dbus-run-session
       "--config-file=${CMAKE_CURRENT_SOURCE_DIR}/tests/contracts/portal-bus.conf"
       -- $<TARGET_FILE:test_portal_pipewire> --gnome)
-    set_tests_properties(test_portal_gnome PROPERTIES TIMEOUT 20)
+    set_tests_properties(test_portal_gnome PROPERTIES TIMEOUT 45)
   endif()
   add_test(NAME test_portal_pipewire COMMAND test_portal_pipewire)
 

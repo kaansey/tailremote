@@ -29,6 +29,7 @@ const EN_DICT = {
   "window.unsupported": "This host does not offer single-window viewing.",
   "window.ended": "Window session ended. Refresh to choose a window again.",
   "window.wait": "Waiting for the selected window…",
+  "window.waitHost": "On the host, select one window in the system picker, then wait for the video here.",
   "window.live": "Live · View only",
   "window.stop": "Stop viewing",
   "window.refresh": "Refresh windows",

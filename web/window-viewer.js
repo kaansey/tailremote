@@ -91,7 +91,7 @@ export function startWindowViewer() {
     const rev = revision;
     refresh.disabled = true;
     stop.hidden = false;
-    status(t('window.wait'));
+    status(t(portal ? 'window.waitHost' : 'window.wait'));
     try {
       const pc = peer = new RTCPeerConnection({ iceServers: [] });
       const end = () => { if (peer === pc) errorState(); };
@@ -134,7 +134,7 @@ export function startWindowViewer() {
       if (answer.viewOnly !== true || typeof sessionID !== 'string' || !sessionID || typeof answer.sdp !== 'string') throw new Error(t('window.ended'));
       // The Linux host may prompt after signaling completes. Give the person
       // at the host time to pick a window, without auto-retrying the prompt.
-      timer = setTimeout(end, portal ? 120000 : 30000);
+      timer = setTimeout(end, portal ? 150000 : 30000);
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     } catch (err) { if (rev === revision) errorState(err); }
   };

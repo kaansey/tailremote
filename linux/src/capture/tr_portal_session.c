@@ -25,6 +25,7 @@ enum {
     TR_PORTAL_PERSIST_REVOKE  = 2u,
     TR_PORTAL_STEP_TIMEOUT_MS = 10000,
     TR_PORTAL_START_TIMEOUT_MS = 60000,
+    TR_PORTAL_WINDOW_PICKER_TIMEOUT_MS = 60000,
 };
 
 bool tr_portal_token_path(char *out, size_t cap) {
@@ -252,6 +253,107 @@ static bool portal_call_and_wait(sd_bus *bus, sd_bus_message *call,
     return ok;
 }
 
+/* A compositor may show its consent dialog before returning the D-Bus
+ * method reply (Hyprland SelectSources), or before its Response signal (Start).
+ * Budget both phases together, and let the owner cancel either phase without
+ * waiting for a synchronous sd_bus_call to time out. Desktop requests retain
+ * their existing policy and cursor-mode negotiation. */
+typedef struct {
+    bool done;
+    int error;
+    sd_bus_message *reply;
+} portal_method_reply_t;
+
+static bool portal_cancelled(const tr_portal_startup_t *startup) {
+    return startup && startup->cancel && atomic_load(startup->cancel);
+}
+
+static bool wait_for_window_event(sd_bus *bus, const bool *done, int64_t deadline,
+                                  const tr_portal_startup_t *startup) {
+    while (!portal_cancelled(startup)) {
+        if (*done) return true;
+        int64_t remaining = deadline - mono_ms();
+        if (remaining <= 0) return false;
+        int r = sd_bus_process(bus, NULL);
+        if (r < 0) return false;
+        if (r > 0) continue;
+        r = sd_bus_wait(bus, (uint64_t)(remaining < 50 ? remaining : 50) * 1000ULL);
+        if (r < 0 && r != -EINTR) return false;
+    }
+    return false;
+}
+
+static int on_window_method_reply(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+    (void)error;
+    portal_method_reply_t *result = userdata;
+    result->error = sd_bus_message_get_errno(message);
+    result->reply = sd_bus_message_ref(message);
+    result->done = true;
+    return 0;
+}
+
+/* On cancellation the portal may still be inside a user-interactive method.
+ * Send Close without synchronously waiting on that same service; the private
+ * bus connection is flushed and then released on startup failure. */
+static void portal_close_pending(sd_bus *bus, const char *path, const char *iface) {
+    if (!path || !path[0]) return;
+    sd_bus_message *message = NULL;
+    if (sd_bus_message_new_method_call(bus, &message, TR_PORTAL_DEST, path, iface, "Close") >= 0) {
+        if (sd_bus_message_set_expect_reply(message, 0) >= 0)
+            (void)sd_bus_send(bus, message, NULL);
+        sd_bus_message_unref(message);
+        (void)sd_bus_flush(bus);
+    }
+}
+
+static bool portal_window_call_and_wait(sd_bus *bus, sd_bus_message *call,
+                                        const char *req_path, portal_resp_t *resp,
+                                        int timeout_ms, tr_portal_startup_t *startup) {
+    memset(resp, 0, sizeof(*resp));
+    if (portal_cancelled(startup)) return false;
+    int64_t deadline = mono_ms() + timeout_ms;
+    sd_bus_slot *signal_slot = NULL, *method_slot = NULL;
+    portal_method_reply_t method = {0};
+    char actual_path[256];
+    snprintf(actual_path, sizeof(actual_path), "%s", req_path);
+    bool ok = false;
+
+    if (sd_bus_match_signal(bus, &signal_slot, TR_PORTAL_DEST, req_path,
+                            TR_PORTAL_IFACE_REQ, "Response", on_portal_response, resp) < 0)
+        return false;
+    if (sd_bus_call_async(bus, &method_slot, call, on_window_method_reply, &method,
+                          (uint64_t)timeout_ms * 1000ULL) < 0)
+        goto done;
+    if (!wait_for_window_event(bus, &method.done, deadline, startup) || method.error)
+        goto done;
+    const char *path = NULL;
+    if (!method.reply || sd_bus_message_read(method.reply, "o", &path) <= 0 || !path)
+        goto done;
+    snprintf(actual_path, sizeof(actual_path), "%s", path);
+    if (strcmp(actual_path, req_path) != 0) {
+        signal_slot = sd_bus_slot_unref(signal_slot);
+        if (sd_bus_match_signal(bus, &signal_slot, TR_PORTAL_DEST, actual_path,
+                                TR_PORTAL_IFACE_REQ, "Response", on_portal_response, resp) < 0)
+            goto done;
+    }
+    ok = wait_for_window_event(bus, &resp->done, deadline, startup) && resp->response == 0;
+
+done:
+    sd_bus_slot_unref(method_slot);
+    sd_bus_slot_unref(signal_slot);
+    sd_bus_message_unref(method.reply);
+    if (!ok) {
+        const char *reason = portal_cancelled(startup) ? "cancelled" :
+                             resp->done ? "rejected" : method.error ? "failed" : "timed out";
+        if (startup) snprintf(startup->error, sizeof(startup->error), "%s %s (response %u)",
+                              sd_bus_message_get_member(call), reason, resp->response);
+        portal_close_pending(bus, actual_path, TR_PORTAL_IFACE_REQ);
+        fprintf(stderr, "[portal] Window %s: %s (%u)\n",
+                sd_bus_message_get_member(call), reason, resp->response);
+    }
+    return ok;
+}
+
 static bool portal_step_create_session(sd_bus *bus, char *handle_out, size_t handle_cap,
                                        bool *rejected, bool window, tr_portal_startup_t *startup) {
     char req_tok[64];
@@ -273,10 +375,15 @@ static bool portal_step_create_session(sd_bus *bus, char *handle_out, size_t han
     }
 
     portal_resp_t resp;
-    bool ok = portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup);
+    bool ok = window
+        ? portal_window_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup)
+        : portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup);
     sd_bus_message_unref(m);
     *rejected = resp.done && resp.response == 2;
     if (!ok || resp.session_handle[0] == '\0') {
+        if (window && resp.session_handle[0])
+            portal_close_pending(bus, resp.session_handle, TR_PORTAL_IFACE_SESS);
+        free(resp.streams);
         return false;
     }
     snprintf(handle_out, handle_cap, "%s", resp.session_handle);
@@ -336,13 +443,21 @@ static bool portal_step_select_sources_mode(sd_bus *bus, const char *session_han
     }
 
     portal_resp_t resp;
-    bool ok = portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup);
+    bool ok = source_types == TR_PORTAL_SRC_WINDOW
+        ? portal_window_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_WINDOW_PICKER_TIMEOUT_MS, startup)
+        : portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS, startup);
     sd_bus_message_unref(m);
+    free(resp.streams);
     return ok;
 }
 
 static bool portal_step_select_sources(sd_bus *bus, const char *session_handle,
                                        uint32_t source_types, bool show_cursor, tr_portal_startup_t *startup) {
+    /* The window picker is a one-shot consent request. Do not retry with
+     * another cursor mode if the person cancels or the picker times out. */
+    if (source_types == TR_PORTAL_SRC_WINDOW)
+        return portal_step_select_sources_mode(bus, session_handle, source_types,
+                                               TR_PORTAL_CURSOR_HIDDEN, startup);
     uint32_t modes = 0;
     int r = sd_bus_get_property_trivial(bus, TR_PORTAL_DEST, TR_PORTAL_PATH,
         TR_PORTAL_IFACE_SC, "AvailableCursorModes", NULL, 'u', &modes);
@@ -369,7 +484,9 @@ static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_re
         return false;
     }
 
-    bool ok = portal_call_and_wait(bus, m, req_path, resp_out, TR_PORTAL_START_TIMEOUT_MS, startup);
+    bool ok = window
+        ? portal_window_call_and_wait(bus, m, req_path, resp_out, TR_PORTAL_WINDOW_PICKER_TIMEOUT_MS, startup)
+        : portal_call_and_wait(bus, m, req_path, resp_out, TR_PORTAL_START_TIMEOUT_MS, startup);
     sd_bus_message_unref(m);
     if (!ok || !resp_out->stream_count) {
         free(resp_out->streams);
@@ -492,8 +609,9 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
                 }
             }
             rejected = start_resp.done && start_resp.response == 2;
-            (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
-                                     TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
+            if (window) portal_close_pending(bus, session_handle, TR_PORTAL_IFACE_SESS);
+            else (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
+                                          TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
         }
         const atomic_bool *cancel = startup ? startup->cancel : NULL;
         if (window || attempt || (cancel && atomic_load(cancel))) break;
@@ -512,6 +630,13 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     }
 
     if (!ok) {
+        sd_bus_unref(bus);
+        return NULL;
+    }
+
+    if (window && portal_cancelled(startup)) {
+        free(start_resp.streams);
+        portal_close_pending(bus, session_handle, TR_PORTAL_IFACE_SESS);
         sd_bus_unref(bus);
         return NULL;
     }
