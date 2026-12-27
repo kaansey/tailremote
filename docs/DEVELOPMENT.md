@@ -1,5 +1,7 @@
 # Development, Packaging & Testing
 
+For the fork's experimental browser/host feature, see [Single-window viewing](window-viewing.md): protocol, platform gates, and interactive-control acceptance criteria.
+
 This document covers building TailRemote from source, signing/notarizing macOS releases, and running end-to-end tests.
 
 ---

@@ -1,3 +1,4 @@
+import { windowSelection } from './window-viewer.js';
 import { api } from './api.js';
 import { displayModeControls, getDisplayModeVersion, resolveOfferMaxSize, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
 import { localizeError, onLanguageChange, t } from './i18n.js';
@@ -307,6 +308,11 @@ export function installPanels({
           }
         };
         nodes.push(add);
+      }
+      if (windowSelection(hostData)) {
+        const link = el('a', t('window.open'), 'windowPanelLink');
+        link.href = '/window.html';
+        nodes.push(link);
       }
       listBox.replaceChildren(...nodes);
     };

@@ -18,6 +18,21 @@ const DEFAULT_FETCH_TIMEOUT_MS = 4000;
 const STORAGE_PREFIX = 'tailremote.i18n.';
 
 const EN_DICT = {
+  "window.open": "View a single window",
+  "window.desc": "Watch one window, without sharing other apps. This mode has no remote input, audio, clipboard or file transfer.",
+  "window.choose": "Choose a window",
+  "window.placeholder": "Select a window…",
+  "window.none": "No shareable windows. Open one on the host, then refresh.",
+  "window.view": "View window",
+  "window.portal": "Choose on host",
+  "window.portalHint": "The host will ask someone there to select one window.",
+  "window.unsupported": "This host does not offer single-window viewing.",
+  "window.ended": "Window session ended. Refresh to choose a window again.",
+  "window.wait": "Waiting for the selected window…",
+  "window.live": "Live · View only",
+  "window.stop": "Stop viewing",
+  "window.refresh": "Refresh windows",
+  "window.back": "Open full desktop",
   "stage.aria": "Remote desktop",
   "hud.connecting": "Connecting…",
   "hud.waiting": "Waiting…",

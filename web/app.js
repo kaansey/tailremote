@@ -1,3 +1,4 @@
+import { startWindowViewer } from './window-viewer.js';
 import { api, readStorage, writeStorage } from './api.js';
 import { setAudioOffer } from './codec.js';
 import { resolveOfferMaxSize, sameOfferMaxSize, viewerMatchTarget } from './display-mode.js';
@@ -48,7 +49,10 @@ const DEFAULTS = {
   hud: false,
 };
 
-startViewer();
+// This page is deliberately not a display route. Never initialize desktop input,
+// transfers, remembered display selection or automatic desktop reconnect here.
+if (location.pathname === '/window.html') startWindowViewer();
+else startViewer();
 
 function startViewer() {
   initLanguage();

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Single window · TailRemote</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main class="windowViewer">
+    <header>
+      <h1 data-i18n="window.open">View a single window</h1>
+      <a href="/" data-i18n="window.back">Open full desktop</a>
+    </header>
+    <p data-i18n="window.desc">Watch one window, without sharing other apps. This mode has no remote input, audio, clipboard or file transfer.</p>
+    <form id="windowAuth" hidden>
+      <label for="windowCode" data-i18n="conn.authPlaceholder">Access code</label>
+      <input id="windowCode" required maxlength="6" autocomplete="one-time-code" autocorrect="off" spellcheck="false">
+      <button data-i18n="conn.connect">Connect</button>
+    </form>
+    <form id="windowPicker" hidden>
+      <label id="windowLabel" for="windowList" data-i18n="window.choose">Choose a window</label>
+      <select id="windowList" required></select>
+      <button id="windowStart" data-i18n="window.view">View window</button>
+    </form>
+    <p id="windowStatus" role="status" aria-live="polite"></p>
+    <video id="windowVideo" autoplay playsinline muted hidden></video>
+    <button id="windowRefresh" type="button" data-i18n="window.refresh">Refresh windows</button>
+    <button id="windowStop" type="button" data-i18n="window.stop" hidden>Stop viewing</button>
+  </main>
+</body>
+</html>
