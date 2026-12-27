@@ -11,6 +11,7 @@ struct MediaTransportOfferOptions {
     var hdr: Bool = false
     var hevcLevel: Int? = nil
     var audio: Bool = false
+    var windowOnly: Bool = false
     var hostIPs: [String]
     var direct: Bool = false
     var fixedBenchmarkBitrateBps: Int? = nil
@@ -164,6 +165,7 @@ final class MediaEngine {
                 "connectionState": snap.connectionState,
                 "iceState": snap.iceState
             ]
+            if session.window != nil { summary["viewOnly"] = true }
             if let encoder = snap.encoder { summary["encoder"] = encoder }
             if let width = snap.width { summary["width"] = width }
             if let height = snap.height { summary["height"] = height }
@@ -217,11 +219,20 @@ final class MediaEngine {
         return .forbidden
     }
 
-    func answer(sdp: String, displayID: CGDirectDisplayID, fps: Int, maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
+    func hasWindowViewer(address: String?, direct: Bool) -> Bool {
+        guard let address else { return false }
+        let normalized = DirectNetwork.normalizeMappedIPv4(address).lowercased()
+        return sessions.values.contains {
+            $0.window != nil && $0.direct == direct &&
+            ($0.ownerClientIP == normalized || $0.viewer?.TailscaleIPs?.contains(normalized) == true)
+        }
+    }
+
+    func answer(sdp: String, displayID: CGDirectDisplayID, window: WindowCaptureTarget? = nil, fps: Int, maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
                 preferredCodec: String? = nil, hdr: Bool = false, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, ownerClientIP: String? = nil, switchDirection: Bool, clientID: String? = nil, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
         let id = UUID().uuidString
-        let transport = try backend.makeSession()
-        let capture = MediaCapture(transport: transport)
+        let transport = try backend.makeSession(windowOnly: window != nil)
+        let capture = MediaCapture(transport: transport, window: window)
         #if !TAILREMOTE_RELEASE_APP
         if trace, FrameTrace.directory != nil {
             capture.trace = FrameTrace(file: id + ".capture.csv", columns: "ptsMs,callbackMs,returnedMs,status,displayMs")
@@ -231,13 +242,17 @@ final class MediaEngine {
             transport: transport,
             capture: capture,
             displayID: displayID,
+            window: window,
             viewer: viewer,
             direct: direct,
             ownerClientIP: ownerClientIP,
             clientID: clientID
         )
         session.didFinish = { [weak self] in Task { @MainActor in self?.close(sessionID: id) } }
-        session.didCaptureStop = { [weak self] in self?.scheduleCaptureRestart() }
+        session.didCaptureStop = { [weak self] in
+            if window != nil { self?.close(sessionID: id) }
+            else { self?.scheduleCaptureRestart() }
+        }
         session.didStart = { [weak self] in self?.lastSessionError = nil }
         session.didFail = { [weak self] error in self?.lastSessionError = error.localizedDescription }
         session.wireCallbacks()
@@ -267,9 +282,10 @@ final class MediaEngine {
                 maxBitrateMbps: maxBitrateMbps,
                 codec: codec,
                 preferredCodec: preferredCodec,
-                hdr: hdr && MediaColor.supportsHDR(displayID),
+                hdr: window == nil && hdr && MediaColor.supportsHDR(displayID),
                 hevcLevel: hevcLevel,
-                audio: audio,
+                audio: window == nil && audio,
+                windowOnly: window != nil,
                 hostIPs: hostIPs,
                 direct: direct,
                 fixedBenchmarkBitrateBps: fixedRateBps
@@ -277,6 +293,7 @@ final class MediaEngine {
             let result = try await transport.negotiateOffer(options) { limits in
                 session.startPreparing(displayID: displayID, fps: fps, limits: limits, maxSize: maxCaptureSize, showCursor: showCursor)
             }
+            if window != nil { try await session.waitUntilPrepared() }
             guard sessions[id] != nil else { throw MediaError("Session closed.") }
             if let clientID, !clientID.isEmpty {
                 closeOtherClients(keeping: clientID, excluding: id)
@@ -309,6 +326,9 @@ final class MediaEngine {
     func switchDisplay(sessionID: String, displayID: CGDirectDisplayID, maxBitrateMbps: Int?, updateBitrate: Bool,
                        fps: Int?, showCursor: Bool? = nil) async throws -> Bool {
         guard let session = sessions[sessionID] else { return false }
+        guard session.window == nil else {
+            throw PlatformError("Cannot switch a window session to a display.", status: 403)
+        }
         return try await session.serializedSwitch { [weak self] in
             guard let self, self.sessions[sessionID] === session else { return false }
             try await session.waitUntilPrepared()
@@ -328,7 +348,7 @@ final class MediaEngine {
     }
 
     func refreshDisplayGeometry(displayID: CGDirectDisplayID) async {
-        for (id, session) in Array(sessions) where session.displayID == displayID {
+        for (id, session) in Array(sessions) where session.window == nil && session.displayID == displayID {
             _ = try? await session.serializedSwitch { [weak self] in
                 guard let self, self.sessions[id] === session else { return }
                 try await session.waitUntilPrepared()
@@ -345,13 +365,14 @@ final class MediaEngine {
     }
 
     func broadcastBinary(_ data: Data) {
-        for session in sessions.values {
+        for session in sessions.values where session.window == nil {
             session.sendBinary(data)
         }
     }
 
     func enableAudio(sessionID: String, sdp: String) async throws -> String? {
         guard let session = sessions[sessionID] else { return nil }
+        guard session.window == nil else { throw PlatformError("Audio is disabled in window mode.", status: 403) }
         guard let answer = try await session.transport.renegotiateAudio(offerSDP: sdp) else { return nil }
         guard sessions[sessionID] != nil else { return nil }
         return answer
@@ -408,11 +429,12 @@ private final class ActiveSession {
     let transport: TailRTCSession
     let capture: MediaCapture
     private(set) var displayID: CGDirectDisplayID
+    let window: WindowCaptureTarget?
     let viewer: TSAccess.Node?
     let direct: Bool
     let ownerClientIP: String?
     let clientID: String?
-    private let controls: PlatformInputSession
+    private let controls: PlatformInputSession?
 
     var didFinish: (() -> Void)?
     var didCaptureStop: (() -> Void)?
@@ -425,22 +447,26 @@ private final class ActiveSession {
     private var prepareTask: Task<Void, Error>?
     private var lastSwitchTask: Task<Void, Never>?
     private var cursorTask: Task<Void, Never>?
+    private var windowWatchTask: Task<Void, Never>?
+    private var windowWorkspaceObservers: [NSObjectProtocol] = []
+    private var windowLockObserver: NSObjectProtocol?
     private var lastCursorShape: String = "default"
 
-    init(transport: TailRTCSession, capture: MediaCapture, displayID: CGDirectDisplayID, viewer: TSAccess.Node?, direct: Bool, ownerClientIP: String? = nil, clientID: String? = nil) {
+    init(transport: TailRTCSession, capture: MediaCapture, displayID: CGDirectDisplayID, window: WindowCaptureTarget? = nil, viewer: TSAccess.Node?, direct: Bool, ownerClientIP: String? = nil, clientID: String? = nil) {
         self.transport = transport
         self.capture = capture
         self.displayID = displayID
+        self.window = window
         self.viewer = viewer
         self.direct = direct
         self.ownerClientIP = ownerClientIP
         self.clientID = clientID
-        self.controls = PlatformInputSession(display: displayID)
+        self.controls = window == nil ? PlatformInputSession(display: displayID) : nil
     }
 
     func setDisplay(_ newDisplayID: CGDirectDisplayID) {
         displayID = newDisplayID
-        controls.setDisplay(newDisplayID)
+        controls?.setDisplay(newDisplayID)
     }
 
     func serializedSwitch<T>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
@@ -474,6 +500,7 @@ private final class ActiveSession {
                     throw MediaError("Session closed.")
                 }
                 self.captureStarted = true
+                self.startWindowWatch()
                 if self.connected {
                     self.capture.requestKeyframe()
                     self.didStart?()
@@ -494,7 +521,7 @@ private final class ActiveSession {
     }
 
     func restartCapture() async {
-        guard !closed, prepareTask != nil else { return }
+        guard !closed, window == nil, prepareTask != nil else { return }
         _ = try? await serializedSwitch { [weak self] in
             guard let self, !self.closed, self.prepareTask != nil else { return }
             try await self.waitUntilPrepared()
@@ -586,7 +613,7 @@ private final class ActiveSession {
         transport.onConnected = { [weak self] in
             guard let self, !self.closed, !self.connected else { return }
             self.connected = true
-            self.startCursorPolling()
+            if self.window == nil { self.startCursorPolling() }
             if self.captureStarted {
                 self.capture.requestKeyframe()
                 self.didStart?()
@@ -595,7 +622,7 @@ private final class ActiveSession {
         transport.onDisconnected = { [weak self] in
             self?.didFinish?()
         }
-        controls.onTextFocus = { [weak self] frame in
+        controls?.onTextFocus = { [weak self] frame in
             Task { @MainActor [weak self] in
                 guard let self, !self.closed, self.connected else { return }
                 self.sendBinary(frame)
@@ -628,6 +655,14 @@ private final class ActiveSession {
         closed = true
         prepareTask?.cancel()
         prepareTask = nil
+        windowWatchTask?.cancel()
+        windowWatchTask = nil
+        for observer in windowWorkspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        windowWorkspaceObservers.removeAll()
+        if let windowLockObserver {
+            DistributedNotificationCenter.default().removeObserver(windowLockObserver)
+            self.windowLockObserver = nil
+        }
         cursorTask?.cancel()
         cursorTask = nil
         capture.stop()
@@ -645,6 +680,33 @@ private final class ActiveSession {
             }
         } else if let stream {
             capture.removeOutput(from: stream)
+        }
+    }
+
+    private func startWindowWatch() {
+        guard let window else { return }
+        for event in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification,
+                      NSWorkspace.willSleepNotification] {
+            windowWorkspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: event, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.didFinish?() }
+            })
+        }
+        // Supplement the console/window availability checks with immediate screen lock notification.
+        windowLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.didFinish?() }
+        }
+        windowWatchTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, !self.closed {
+                guard window.isAvailable() else {
+                    self.didFinish?()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
         }
     }
 

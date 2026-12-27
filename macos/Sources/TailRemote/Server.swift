@@ -100,6 +100,7 @@ actor HostHTTPServer {
     private let handler: Handler
     private let createUpload: UploadCreator
     private let downloadLookup: DownloadLookup
+    private let permitsFileTransfer: @Sendable (String?, Bool) async -> Bool
     private let appleTouchIconProvider: (@Sendable () -> Data?)?
     private let tailscaleProxyVerifier: TailscaleProxyVerifier
     nonisolated let localKey: String
@@ -152,6 +153,7 @@ actor HostHTTPServer {
         handler: @escaping Handler,
         createUpload: @escaping UploadCreator,
         downloadLookup: @escaping DownloadLookup,
+        permitsFileTransfer: @escaping @Sendable (String?, Bool) async -> Bool = { _, _ in true },
         appleTouchIconProvider: (@Sendable () -> Data?)? = nil,
         pacer: HTTPTransferPacer = .shared,
         tailscaleProxyVerifier: @escaping TailscaleProxyVerifier = {
@@ -166,6 +168,7 @@ actor HostHTTPServer {
         self.handler = handler
         self.createUpload = createUpload
         self.downloadLookup = downloadLookup
+        self.permitsFileTransfer = permitsFileTransfer
         self.appleTouchIconProvider = appleTouchIconProvider
         self.tailscaleProxyVerifier = tailscaleProxyVerifier
         self.localKey = localKey
@@ -449,6 +452,7 @@ actor HostHTTPServer {
     }
 
     private static func staticResource(for path: String) -> (file: String, mime: String)? {
+        if path == "/window.html" { return ("window.html", "text/html; charset=utf-8") }
         if path == "/" || path.hasPrefix("/display/") {
             return ("index.html", "text/html; charset=utf-8")
         }
@@ -489,6 +493,11 @@ actor HostHTTPServer {
     }
 
     func response(to request: HTTPRequest, local: Bool, direct: Bool, origin: String, clientIP: String?, hostHeader: String?, inlineStatus: Bool = true) async -> HostResponse {
+        if !local && (request.path == "/api/files/upload" || request.path == "/api/files/download") {
+            guard await permitsFileTransfer(clientIP, direct) else {
+                return .error("Unavailable in window viewing mode.", status: 403)
+            }
+        }
         if request.path == "/api/files/upload" && request.method == "POST" {
             guard originMatches(request.headers["origin"], expected: origin) else {
                 return .error("Open this action from TailRemote.", status: 403)

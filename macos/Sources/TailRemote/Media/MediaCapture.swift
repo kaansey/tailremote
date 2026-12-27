@@ -65,6 +65,8 @@ struct H264HighLevel {
 
 final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let transport: TailRTCSession
+    private let window: WindowCaptureTarget?
+    private static let windowBackground = CGColor(gray: 0, alpha: 1)
     private let queue = DispatchQueue(label: "TailRemote.capture", qos: .userInteractive)
     @MainActor private(set) var stream: SCStream?
     @MainActor private var config: SCStreamConfiguration?
@@ -297,8 +299,9 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         ensureSettleTimerLocked().schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(5))
     }
 
-    init(transport: TailRTCSession) {
+    init(transport: TailRTCSession, window: WindowCaptureTarget? = nil) {
         self.transport = transport
+        self.window = window
     }
 
     @MainActor
@@ -313,19 +316,49 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         self.displayID = displayID
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw MediaError("The selected display is no longer available.")
+        let filter: SCContentFilter
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let color: MediaColor
+        if let window {
+            guard WindowCaptureTarget.canCapture(), window.isAvailable(),
+                  let selected = content.windows.first(where: { WindowCaptureTarget.from($0) == window }) else {
+                throw MediaError("The selected window is no longer available.")
+            }
+            filter = SCContentFilter(desktopIndependentWindow: selected)
+            let scale: CGFloat
+            if #available(macOS 14.0, *) { scale = CGFloat(filter.pointPixelScale) }
+            else { scale = 2 }
+            pixelWidth = max(2, Int((selected.frame.width * scale).rounded()) / 2 * 2)
+            pixelHeight = max(2, Int((selected.frame.height * scale).rounded()) / 2 * 2)
+            color = .standard
+        } else {
+            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                throw MediaError("The selected display is no longer available.")
+            }
+            filter = SCContentFilter(display: display, excludingWindows: [])
+            (pixelWidth, pixelHeight) = Self.pixelSize(for: display, filter: filter, displayID: displayID)
+            color = MediaColor.capture(displayID: displayID, hdr: transport.hdrNegotiated)
         }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let (pixelWidth, pixelHeight) = Self.pixelSize(for: display, filter: filter, displayID: displayID)
-        let color = MediaColor.capture(displayID: displayID, hdr: transport.hdrNegotiated)
         let config = SCStreamConfiguration()
         nativePixelSize = (pixelWidth, pixelHeight)
         applyFittedSize(to: config)
         color.apply(to: config)
         config.minimumFrameInterval = Self.minimumFrameInterval(for: fps)
         config.queueDepth = 6
-        config.showsCursor = showCursor
+        config.showsCursor = window == nil && showCursor
+        if window != nil {
+            // Fixed output canvas with aspect-fit scaling on resize; never capture a display.
+            config.scalesToFit = true
+            config.backgroundColor = Self.windowBackground
+            config.capturesAudio = false
+            if #available(macOS 14.0, *) {
+                config.preservesAspectRatio = true
+                config.ignoreShadowsSingleWindow = true
+            }
+            if #available(macOS 14.2, *) { config.includeChildWindows = false }
+            if #available(macOS 15.0, *) { config.captureMicrophone = false }
+        }
         let width = config.width, height = config.height
         let transport = self.transport
         DispatchQueue.global(qos: .userInteractive).async {
@@ -416,7 +449,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     @MainActor
     func refreshGeometry() async throws {
-        guard let stream, let config, displayID != 0 else { return }
+        guard window == nil, let stream, let config, displayID != 0 else { return }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else { return }
@@ -474,7 +507,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     @MainActor
     func switchDisplay(to newDisplayID: CGDirectDisplayID, fps: Int? = nil, showCursor: Bool? = nil) async throws {
-        guard let stream, let config else { throw MediaError("Capture stream is not active.") }
+        guard window == nil, let stream, let config else { throw MediaError("Capture stream is not active or is a window.") }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == newDisplayID }) else {
             throw MediaError("Display not found.")
@@ -497,7 +530,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if let showCursor {
             self.showCursor = showCursor
-            config.showsCursor = showCursor
+            config.showsCursor = window == nil && showCursor
         }
         color.apply(to: config)
         applyFittedSize(to: config)
@@ -559,7 +592,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             config.minimumFrameInterval = Self.minimumFrameInterval(for: fps)
         }
         if let showCursor {
-            config.showsCursor = showCursor
+            config.showsCursor = window == nil && showCursor
         }
         try await stream.updateConfiguration(config)
     }
@@ -597,6 +630,15 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard activeStreamID == ObjectIdentifier(stream), !queueColorTransition else { return }
+        if window != nil, !WindowCaptureTarget.canCapture() {
+            activeStreamID = nil
+            cancelSettleTimerLocked()
+            cancelDropRetryTimerLocked()
+            firstPictureBuffer = nil
+            lastPixelBuffer = nil
+            didStop?()
+            return
+        }
         guard type == .screen, sample.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false),
               CFArrayGetCount(attachments) > 0,

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import ScreenCaptureKit
 
 extension HostController {
     private static let supportedFrameRates = [30, 60, 90, 120]
@@ -67,6 +68,7 @@ extension HostController {
             "sameDevice": isSameDeviceRequest(req),
             "networkError": networkError as Any, "displayError": displayError as Any,
             "screenRecording": system.screenRecording,
+            "windowCapture": ["supported": system.screenRecording && WindowCaptureTarget.canCapture(), "viewOnly": true, "selection": "list"],
             "accessibility": AXIsProcessTrusted(),
             "stylus": true,
             "launchAtLogin": system.launchAtLogin,
@@ -143,9 +145,23 @@ extension HostController {
         return (enabled, portValue, rotateToken)
     }
 
+    func windowCaller(_ req: HostRequest) throws -> String {
+        if req.local { return "local" }
+        if req.direct {
+            guard directConfig.enabled, req.directToken == directConfig.token else {
+                throw PlatformError("Direct access has expired.", status: 401)
+            }
+        }
+        guard let ip = Self.normalizeClientIP(req.clientIP) else {
+            throw PlatformError("Authenticated peer required.", status: 403)
+        }
+        return (req.direct ? "direct:" : "tailnet:") + ip
+    }
+
     private struct ParsedOffer {
         let sdp: String
         let display: CGDirectDisplayID
+        let window: WindowCaptureTarget?
         let fps: Int
         let audio: Bool
         let maxBitrateMbps: Int?
@@ -161,17 +177,45 @@ extension HostController {
     }
 
     @inline(never)
-    private func parseOffer(_ req: HostRequest) throws -> ParsedOffer {
-        PlatformPower.wakeDisplay()
+    private func parseOffer(_ req: HostRequest, windowOnly: Bool) throws -> ParsedOffer {
         let o = try JSONObject.decode(req.body)
         guard let sdp = o["sdp"] as? String,
-              let displayID = o["displayID"] as? String,
               let fps = JSONObject.int(o, "fps"),
               let audio = JSONObject.bool(o, "audio") else {
             throw PlatformError("Invalid offer payload.", status: 400)
         }
-        guard let display = displays.resolve(displayID) else {
-            throw PlatformError("This display is unavailable.", status: 404)
+        let window: WindowCaptureTarget?
+        let display: CGDirectDisplayID
+        if windowOnly {
+            guard o["displayID"] == nil, o["displayId"] == nil else {
+                throw PlatformError("A window offer must not select a display.", status: 400)
+            }
+            guard !audio, !sdp.split(whereSeparator: \.isNewline).contains(where: {
+                $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("m=audio")
+            }) else {
+                throw PlatformError("Audio media is not allowed in window mode.", status: 400)
+            }
+            guard let windowId = try JSONObject.optString(o, "windowId"), !windowId.isEmpty else {
+                throw PlatformError("Window selection required.", status: 400)
+            }
+            window = try windowCatalog.consume(id: windowId, caller: windowCaller(req))
+            guard window?.isAvailable() == true else {
+                throw PlatformError("Selected window is unavailable.", status: 404)
+            }
+            display = 0
+        } else {
+            guard o["windowId"] == nil else {
+                throw PlatformError("Use the window-offer endpoint.", status: 400)
+            }
+            PlatformPower.wakeDisplay()
+            guard let displayID = o["displayID"] as? String else {
+                throw PlatformError("Invalid offer payload.", status: 400)
+            }
+            guard let resolved = displays.resolve(displayID) else {
+                throw PlatformError("This display is unavailable.", status: 404)
+            }
+            display = resolved
+            window = nil
         }
         guard Self.supportedFrameRates.contains(fps) else {
             throw PlatformError("Unsupported frame rate.", status: 400)
@@ -196,16 +240,16 @@ extension HostController {
         let rawClientID = try JSONObject.optString(o, "clientId")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientID: String? = rawClientID.flatMap { $0.isEmpty ? nil : String($0.prefix(64)) }
         return ParsedOffer(
-            sdp: sdp, display: display, fps: fps, audio: audio,
-            maxBitrateMbps: maxBitrateMbps, showCursor: showCursor,
-            codec: codec, preferredCodec: preferredCodec, hdr: hdr, hevcLevel: hevcLevel,
+            sdp: sdp, display: display, window: window, fps: fps, audio: windowOnly ? false : audio,
+            maxBitrateMbps: maxBitrateMbps, showCursor: windowOnly ? false : showCursor,
+            codec: codec, preferredCodec: preferredCodec, hdr: !windowOnly && hdr, hevcLevel: hevcLevel,
             maxCaptureSize: maxCaptureSize, trace: trace, switchDirection: switchDirection,
             clientID: clientID
         )
     }
 
     @inline(never)
-    func handleOffer(_ req: HostRequest) async throws -> Any {
+    func handleOffer(_ req: HostRequest, windowOnly: Bool = false) async throws -> Any {
         if req.direct {
             guard directConfig.enabled, req.directToken == directConfig.token else {
                 throw PlatformError("Direct access has expired.", status: 401)
@@ -215,7 +259,7 @@ extension HostController {
             throw PlatformError("This is your own Mac. Choose another desktop from the TailRemote menu.", status: 409)
         }
         do {
-            let parsed = try parseOffer(req)
+            let parsed = try parseOffer(req, windowOnly: windowOnly)
             let hostIPs: [String]
             let viewer: TSAccess.Node?
             if req.direct {
@@ -237,7 +281,7 @@ extension HostController {
                 viewer = link.viewer
             }
             let result = try await media.answer(
-                sdp: parsed.sdp, displayID: parsed.display, fps: parsed.fps,
+                sdp: parsed.sdp, displayID: parsed.display, window: parsed.window, fps: parsed.fps,
                 maxBitrateMbps: parsed.maxBitrateMbps, showCursor: parsed.showCursor,
                 codec: parsed.codec, preferredCodec: parsed.preferredCodec, hdr: parsed.hdr, hevcLevel: parsed.hevcLevel,
                 maxCaptureSize: parsed.maxCaptureSize, audio: parsed.audio,
@@ -245,7 +289,9 @@ extension HostController {
                 ownerClientIP: Self.normalizeClientIP(req.clientIP),
                 switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace
             )
-            return ["sessionID": result.sessionID, "sdp": result.sdp]
+            var answer: [String: Any] = ["sessionID": result.sessionID, "sdp": result.sdp]
+            if windowOnly { answer["viewOnly"] = true }
+            return answer
         } catch {
             media.lastSessionError = error.localizedDescription
             throw error

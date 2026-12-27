@@ -14,6 +14,7 @@ final class HostController {
     }()
     let displays: PlatformDisplays
     let transfer = PlatformTransfer()
+    let windowCatalog = WindowCaptureCatalog()
     let dropProbe = DropTargetProbe()
     var nativeFileDrag = NativeFileDrag()
 
@@ -225,6 +226,12 @@ final class HostController {
 
     func handle(_ req: HostRequest) async -> HostResponse {
         do {
+            if !req.local && media.hasWindowViewer(address: req.clientIP, direct: req.direct) {
+                if ["/api/clipboard", "/api/drop-target", "/api/displays"].contains(req.path) ||
+                   req.path.hasPrefix("/api/displays/") {
+                    throw PlatformError("Unavailable in window viewing mode.", status: 403)
+                }
+            }
             if let syncPayload = try handleSyncRoute(req) {
                 return try .json(syncPayload)
             }
@@ -266,6 +273,10 @@ final class HostController {
                     updateDirect(enabled: parsed.enabled, port: parsed.port, rotateToken: parsed.rotateToken) { cont.resume(with: $0) }
                 }
                 response = directStatusPayload(includeToken: true)
+            case ("GET", "/api/windows"):
+                response = ["windows": try await windowCatalog.list(caller: windowCaller(req))]
+            case ("POST", "/api/window-offer"):
+                response = try await handleOffer(req, windowOnly: true)
             case ("POST", "/api/offer"):
                 AppUpdater.shared.checkIfStale()
                 response = try await handleOffer(req)
