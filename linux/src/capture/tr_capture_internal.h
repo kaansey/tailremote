@@ -173,6 +173,7 @@ struct tr_capture {
     bool     frame_failed;
 
     bool                 use_portal;
+    bool                 window_only;
     bool                 portal_is_virtual;
     uint32_t             portal_node_id;
     tr_portal_session_t *portal_session;

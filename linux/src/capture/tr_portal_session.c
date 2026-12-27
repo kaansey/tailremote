@@ -253,13 +253,13 @@ static bool portal_call_and_wait(sd_bus *bus, sd_bus_message *call,
 }
 
 static bool portal_step_create_session(sd_bus *bus, char *handle_out, size_t handle_cap,
-                                       bool *rejected, tr_portal_startup_t *startup) {
+                                       bool *rejected, bool window, tr_portal_startup_t *startup) {
     char req_tok[64];
     char sess_tok[64];
     char req_path[256];
     uint64_t seq = 0;
     sd_bus_message *m = NULL;
-    if (!portal_new_request(bus, "tr_req", TR_PORTAL_IFACE_RD, "CreateSession",
+    if (!portal_new_request(bus, "tr_req", window ? TR_PORTAL_IFACE_SC : TR_PORTAL_IFACE_RD, "CreateSession",
                             req_tok, sizeof(req_tok), req_path, sizeof(req_path), &m, &seq)) {
         return false;
     }
@@ -354,11 +354,11 @@ static bool portal_step_select_sources(sd_bus *bus, const char *session_handle,
     return portal_step_select_sources_mode(bus, session_handle, source_types, fallback, startup);
 }
 
-static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_resp_t *resp_out, tr_portal_startup_t *startup) {
+static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_resp_t *resp_out, bool window, tr_portal_startup_t *startup) {
     char req_tok[64];
     char req_path[256];
     sd_bus_message *m = NULL;
-    if (!portal_new_request(bus, "tr_start", TR_PORTAL_IFACE_RD, "Start",
+    if (!portal_new_request(bus, "tr_start", window ? TR_PORTAL_IFACE_SC : TR_PORTAL_IFACE_RD, "Start",
                             req_tok, sizeof(req_tok), req_path, sizeof(req_path), &m, NULL)) {
         return false;
     }
@@ -450,10 +450,11 @@ static bool kde_streams_support_eis(const tr_portal_stream_t *streams, size_t co
     return true;
 }
 
-static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virtual_display, tr_portal_startup_t *startup) {
+static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virtual_display, bool window, tr_portal_startup_t *startup) {
 #ifndef TAILREMOTE_HAS_SDBUS
     (void)show_cursor;
     (void)virtual_display;
+    (void)window;
     (void)startup;
     return NULL;
 #else
@@ -463,10 +464,11 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     }
 
     char saved_token[TR_PORTAL_TOKEN_MAX];
-    bool has_token = virtual_display
+    bool has_token = !window && (virtual_display
         ? tr_portal_virtual_token_load(saved_token, sizeof(saved_token))
-        : tr_portal_token_load(saved_token, sizeof(saved_token));
-    uint32_t source_types = virtual_display ? TR_PORTAL_SRC_VIRTUAL : TR_PORTAL_SRC_MONITOR;
+        : tr_portal_token_load(saved_token, sizeof(saved_token)));
+    uint32_t source_types = window ? TR_PORTAL_SRC_WINDOW :
+        (virtual_display ? TR_PORTAL_SRC_VIRTUAL : TR_PORTAL_SRC_MONITOR);
     char session_handle[256] = {0};
     portal_resp_t start_resp;
     memset(&start_resp, 0, sizeof(start_resp));
@@ -475,19 +477,26 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool rejected = false;
         session_handle[0] = '\0';
-        if (portal_step_create_session(bus, session_handle, sizeof(session_handle), &rejected, startup)) {
-            if (portal_step_select_devices(bus, session_handle, has_token ? saved_token : NULL, startup) &&
+        if (portal_step_create_session(bus, session_handle, sizeof(session_handle), &rejected, window, startup)) {
+            if ((window || portal_step_select_devices(bus, session_handle, has_token ? saved_token : NULL, startup)) &&
                 portal_step_select_sources(bus, session_handle, source_types, show_cursor, startup) &&
-                portal_step_start(bus, session_handle, &start_resp, startup)) {
-                ok = true;
-                break;
+                portal_step_start(bus, session_handle, &start_resp, window, startup)) {
+                if (window && !tr_portal_valid_window_stream(start_resp.streams, start_resp.stream_count)) {
+                    free(start_resp.streams);
+                    start_resp.streams = NULL;
+                    if (startup) snprintf(startup->error, sizeof(startup->error),
+                                          "Portal did not return exactly one confirmed window");
+                } else {
+                    ok = true;
+                    break;
+                }
             }
             rejected = start_resp.done && start_resp.response == 2;
             (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
                                      TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
         }
         const atomic_bool *cancel = startup ? startup->cancel : NULL;
-        if (attempt || (cancel && atomic_load(cancel))) break;
+        if (window || attempt || (cancel && atomic_load(cancel))) break;
         if (rejected && tr_portal_wake_gnome(bus, cancel)) {
             usleep(200000);
             if (startup) startup->error[0] = '\0';
@@ -507,7 +516,7 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         return NULL;
     }
 
-    if (start_resp.restore_token[0]) {
+    if (!window && start_resp.restore_token[0]) {
         if (virtual_display) {
             (void)tr_portal_virtual_token_save(start_resp.restore_token);
         } else {
@@ -538,13 +547,14 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         sd_bus_unref(bus);
         return NULL;
     }
-    ps->base.ops = &tr_portal_sdbus_input_ops;
+    ps->base.ops = window ? NULL : &tr_portal_sdbus_input_ops;
     atomic_init(&ps->refcount, 1);
     pthread_mutex_init(&ps->mu, NULL);
     pthread_mutex_init(&ps->cb_mu, NULL);
     pthread_mutex_init(&ps->monitor_join_mu, NULL);
     atomic_init(&ps->open, true);
     ps->is_virtual = virtual_display;
+    ps->is_window = window;
     ps->uses_mutter = tr_portal_name_has_owner(bus, TR_MUTTER_REMOTE_DESKTOP, 0);
     ps->uses_kde = tr_portal_name_has_owner(bus, "org.freedesktop.impl.portal.desktop.kde", 0);
     atomic_init(&ps->monitor_stop, false);
@@ -577,8 +587,8 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
             tr_portal_session_unref(ps);
             return NULL;
         }
-    } else if (ps->uses_mutter ||
-               (ps->uses_kde && kde_streams_support_eis(ps->streams, ps->stream_count))) {
+    } else if (!window && (ps->uses_mutter ||
+               (ps->uses_kde && kde_streams_support_eis(ps->streams, ps->stream_count)))) {
         (void)tr_portal_eis_open(ps);
     }
     tr_portal_monitor_start(ps);
@@ -587,11 +597,38 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
 }
 
 tr_portal_session_t *tr_portal_session_open(bool show_cursor, tr_portal_startup_t *startup) {
-    return portal_session_open_impl(show_cursor, false, startup);
+    return portal_session_open_impl(show_cursor, false, false, startup);
 }
 
 tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor) {
-    return portal_session_open_impl(show_cursor, true, NULL);
+    return portal_session_open_impl(show_cursor, true, false, NULL);
+}
+
+bool tr_portal_supports_window(void) {
+#if defined(TAILREMOTE_HAS_SDBUS) && defined(TAILREMOTE_HAS_PIPEWIRE)
+    sd_bus *bus = NULL;
+    if (sd_bus_open_user(&bus) < 0 || !bus) return false;
+    sd_bus_set_method_call_timeout(bus, 1500000);
+    uint32_t types = 0, version = 0;
+    bool supported = sd_bus_get_property_trivial(bus, TR_PORTAL_DEST, TR_PORTAL_PATH,
+        TR_PORTAL_IFACE_SC, "AvailableSourceTypes", NULL, 'u', &types) >= 0 &&
+        (types & TR_PORTAL_SRC_WINDOW) != 0 &&
+        sd_bus_get_property_trivial(bus, TR_PORTAL_DEST, TR_PORTAL_PATH,
+        TR_PORTAL_IFACE_SC, "version", NULL, 'u', &version) >= 0 && version >= 3;
+    sd_bus_unref(bus);
+    return supported;
+#else
+    return false;
+#endif
+}
+
+tr_portal_session_t *tr_portal_session_open_window(bool show_cursor, tr_portal_startup_t *startup) {
+    if (!tr_portal_supports_window()) return NULL;
+    return portal_session_open_impl(show_cursor, false, true, startup);
+}
+
+bool tr_portal_session_is_window(const tr_portal_session_t *ps) {
+    return ps && ps->is_window;
 }
 
 tr_portal_session_t *tr_portal_session_ref(tr_portal_session_t *ps) {

@@ -177,7 +177,7 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
 static void on_audio_packet(const uint8_t *opus_data, size_t opus_len,
                             int64_t pts_us, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
-    if (!s || !s->rtc || !opus_data || opus_len == 0) return;
+    if (!s || s->window_only || !s->rtc || !opus_data || opus_len == 0) return;
     uint32_t rtp_ts = (uint32_t)(((uint64_t)pts_us * 48ULL) / 1000ULL);
     tailrtc_send_audio_packet(s->rtc, opus_data, opus_len, rtp_ts);
 }
@@ -188,7 +188,7 @@ static bool clipboard_event(void *ctx, const uint8_t *frame, size_t len, uint64_
     pthread_mutex_lock(&host->mu);
     for (int i = 0; i < TR_MAX_SESSIONS; i++) {
         tr_session_t *s = host->sessions[i];
-        if (!s || !s->clipboard_ready || !atomic_load(&s->connected) ||
+        if (!s || s->window_only || !s->clipboard_ready || !atomic_load(&s->connected) ||
             atomic_load(&s->tearing_down)) continue;
         active = true;
         if (frame && s->rtc && s->clipboard_revision != revision &&
@@ -206,7 +206,7 @@ static void on_rtc_connected(void *userdata) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     tailrtc_set_media_clock(s->rtc, (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec);
     atomic_store(&s->connected, true);
-    tr_transfer_monitor_clipboard(s->host->transfer, clipboard_event, s->host);
+    if (!s->window_only) tr_transfer_monitor_clipboard(s->host->transfer, clipboard_event, s->host);
     atomic_store(&s->disconnected_ms, 0);
     atomic_store(&s->force_idr, true);
     pthread_mutex_lock(&s->media_mu);
@@ -236,10 +236,14 @@ static void on_rtc_disconnected(void *userdata) {
     }
     pthread_mutex_unlock(&s->media_mu);
     if (atomic_load(&s->tearing_down)) return;
-    tr_input_t *in = s->input ? s->input : (s->host ? s->host->input : NULL);
-    tr_stylus_uinput_close(&s->stylus, in);
-    if (in) {
-        tr_input_release_all(in);
+    if (!s->window_only) {
+        tr_input_t *in = s->input ? s->input : (s->host ? s->host->input : NULL);
+        tr_stylus_uinput_close(&s->stylus, in);
+        if (in) tr_input_release_all(in);
+    } else {
+        /* A new viewing connection must request a new host-approved window. */
+        atomic_store(&s->startup_failed, true);
+        tr_host_wake_reaper(s->host);
     }
     pthread_mutex_lock(&s->host->mu);
     tr_host_refresh_idle_inhibit_locked(s->host);
@@ -264,7 +268,7 @@ static void on_rtc_target_bitrate(void *userdata, uint32_t bitrate_bps) {
 }
 
 void tr_host_media_on_datachannel_open(tr_session_t *s, const char *label) {
-    if (!s || !s->rtc || !label) return;
+    if (!s || s->window_only || !s->rtc || !label) return;
     if (strcmp(label, "input") == 0) {
         pthread_mutex_lock(&s->host->mu);
         s->clipboard_ready = true;
@@ -296,6 +300,11 @@ static void on_rtc_datachannel_open(void *userdata, const char *label) {
 void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, size_t len) {
     if (!s || !data || len == 0) return;
 
+    if (s->window_only) {
+        if (len == 16 && memcmp(data, "request-keyframe", 16) == 0)
+            on_rtc_request_keyframe(s);
+        return;
+    }
     uint8_t op = data[0];
     tr_input_t *in = s->input ? s->input : (s->host ? s->host->input : NULL);
 
@@ -419,7 +428,9 @@ tailrtc_t *tr_host_create_rtc(tr_session_t *s) {
 }
 
 tr_capture_t *tr_host_create_capture(tr_session_t *s) {
-    tr_capture_t *new_cap = tr_capture_create(s->display_id, s->fps, on_capture_frame, s);
+    tr_capture_t *new_cap = s->window_only
+        ? tr_capture_create_window(s->fps, on_capture_frame, s)
+        : tr_capture_create(s->display_id, s->fps, on_capture_frame, s);
     if (new_cap) {
         tr_capture_set_show_cursor(new_cap, s->show_cursor);
         tr_capture_set_hdr(new_cap, s->hdr_requested);
@@ -428,6 +439,7 @@ tr_capture_t *tr_host_create_capture(tr_session_t *s) {
 }
 
 void tr_host_start_audio(tr_session_t *s) {
+    if (s->window_only) return;
     s->audio = tr_audio_create(on_audio_packet, s);
     if (s->audio) tr_audio_start(s->audio);
 }
@@ -461,7 +473,8 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
         tailrtc_destroy(s->rtc);
         s->rtc = NULL;
     }
-    tr_stylus_uinput_destroy(&s->stylus, s->input ? s->input : (s->host ? s->host->input : NULL));
+    tr_stylus_uinput_destroy(&s->stylus, s->window_only ? NULL :
+                           (s->input ? s->input : (s->host ? s->host->input : NULL)));
     tr_host_focus_destroy(s);
     if (s->input) {
         tr_input_destroy(s->input);

@@ -107,10 +107,13 @@ static void on_stream_state_changed(void *userdata,
                                     enum pw_stream_state old_state,
                                     enum pw_stream_state state,
                                     const char *error) {
-    (void)userdata;
-    (void)old_state;
-    (void)state;
+    tr_capture_pw_t *pw = userdata;
     (void)error;
+    if (pw && tr_portal_session_is_window(pw->portal) &&
+        (state == PW_STREAM_STATE_ERROR ||
+         (state == PW_STREAM_STATE_UNCONNECTED && old_state != PW_STREAM_STATE_CONNECTING))) {
+        atomic_store(&pw->stopping, true);
+    }
 }
 
 static void on_stream_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
@@ -262,6 +265,8 @@ static void on_portal_session_closed_cb(void *userdata) {
 }
 
 static void emit_buffer(tr_capture_pw_t *pw, struct pw_buffer *b, bool captured) {
+    if (tr_portal_session_is_window(pw->portal) &&
+        (!tr_portal_session_is_open(pw->portal) || atomic_load(&pw->stopping))) return;
     struct spa_data *d = &b->buffer->datas[0];
     tr_frame_t frame;
     memset(&frame, 0, sizeof(frame));
@@ -682,6 +687,10 @@ void tr_capture_pw_request_settle(tr_capture_pw_t *pw) {
     }
 }
 
+bool tr_capture_pw_is_active(const tr_capture_pw_t *pw) {
+    return pw && !atomic_load(&pw->stopping);
+}
+
 void tr_capture_pw_destroy(tr_capture_pw_t *pw) {
     if (!pw) {
         return;
@@ -771,6 +780,7 @@ void tr_capture_pw_set_fps(tr_capture_pw_t *pw, int fps) { (void)pw; (void)fps; 
 void tr_capture_pw_disable_dmabuf(tr_capture_pw_t *pw) { (void)pw; }
 void tr_capture_pw_request_settle(tr_capture_pw_t *pw) { (void)pw; }
 
+bool tr_capture_pw_is_active(const tr_capture_pw_t *pw) { (void)pw; return false; }
 void tr_capture_pw_destroy(tr_capture_pw_t *pw) { (void)pw; }
 
 #endif /* TAILREMOTE_HAS_PIPEWIRE */

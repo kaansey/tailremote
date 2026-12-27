@@ -161,6 +161,9 @@ tr_capture_t *tr_capture_create(const char *display_id, int fps, tr_frame_cb cb,
     g_rec.capture.userdata = userdata;
     return &g_rec.capture;
 }
+tr_capture_t *tr_capture_create_window(int fps, tr_frame_cb cb, void *userdata) {
+    return tr_capture_create(NULL, fps, cb, userdata);
+}
 int tr_capture_list_displays_cached(tr_display_t *out, int max_out) { (void)out; (void)max_out; return 0; }
 void tr_capture_set_hdr(tr_capture_t *cap, bool hdr) { (void)cap; (void)hdr; }
 void tr_capture_set_show_cursor(tr_capture_t *cap, bool show_cursor) { (void)cap; (void)show_cursor; }
@@ -206,6 +209,7 @@ void tr_audio_destroy(tr_audio_t *audio) { (void)audio; }
 uint64_t tr_host_now_ms(void) { return 0; }
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
 void tr_host_sync_sleep_inhibit(tr_host_t *host) { (void)host; }
+void tr_host_wake_reaper(tr_host_t *host) { (void)host; }
 
 void tailhttp_pacer_session_started(void) {}
 void tailhttp_pacer_session_ended(void) {}
@@ -375,6 +379,22 @@ int main(void) {
     CHECK(g_rec.encode_calls == 2 && g_rec.pixels == pixels && g_rec.idr);
     s.cap->on_frame(&s.cap->cached, s.cap->userdata);
     CHECK(g_rec.encode_calls == 3 && !g_rec.idr);
+
+    reset_rec();
+    s.window_only = true;
+    s.clipboard_ready = false;
+    tr_host_media_on_datachannel_open(&s, "input");
+    CHECK(!s.clipboard_ready && g_rec.binary_calls == 0);
+    uint8_t input_frames[][20] = {{0x01}, {0x02}, {0x03}, {0x04}, {0x05}, {0x06}, {0x09}};
+    const size_t frame_lens[] = {10, 11, 11, 8, 8, 8, 20};
+    for (size_t i = 0; i < sizeof(frame_lens) / sizeof(frame_lens[0]); ++i)
+        tr_host_media_on_datachannel_message(&s, input_frames[i], frame_lens[i]);
+    tr_host_media_on_datachannel_message(&s, text_frame, 3u + ulen);
+    CHECK(g_rec.mouse_move_calls == 0 && g_rec.mouse_button_calls == 0 &&
+          g_rec.key_calls == 0 && g_rec.text_calls == 0 && g_rec.mouse_wheel_calls == 0 &&
+          g_rec.magnify_calls == 0);
+    tr_host_media_on_datachannel_message(&s, (const uint8_t *)"request-keyframe", 16);
+    CHECK(g_rec.settle_calls == 1);
 
     tr_stylus_uinput_destroy(&s.stylus, NULL);
     pthread_mutex_destroy(&s.media_mu);

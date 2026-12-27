@@ -438,6 +438,12 @@ tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
     return cap;
 }
 
+tr_capture_t *tr_capture_create_window(int target_fps, tr_frame_cb on_frame, void *userdata) {
+    tr_capture_t *cap = tr_capture_create(NULL, target_fps, on_frame, userdata);
+    if (cap) cap->window_only = true;
+    return cap;
+}
+
 void tr_capture_set_hdr(tr_capture_t *cap, bool hdr) {
     if (!cap) return;
     cap->hdr = hdr;
@@ -456,7 +462,9 @@ const char *tr_capture_startup_error(const tr_capture_t *cap) {
 }
 
 bool tr_capture_is_active(const tr_capture_t *cap) {
-    return cap && atomic_load(&cap->active);
+    return cap && atomic_load(&cap->active) &&
+        (!cap->window_only || (tr_portal_session_is_open(cap->portal_session) &&
+                              tr_capture_pw_is_active(cap->pw_cap)));
 }
 
 int tr_capture_start(tr_capture_t *cap) {
@@ -467,17 +475,17 @@ int tr_capture_start_cancellable(tr_capture_t *cap, const atomic_bool *cancel) {
     if (!cap || cap->started) {
         return -1;
     }
-    tr_capture_wake_dpms();
+    if (!cap->window_only) tr_capture_wake_dpms();
     atomic_store(&cap->stop_req, false);
     atomic_store(&cap->active, true);
 
-    if (tr_capture_detect_backend() == TR_CAPTURE_BACKEND_PORTAL) {
-        bool want_virtual = tr_portal_virtual_is_id(cap->display_id);
+    if (cap->window_only || tr_capture_detect_backend() == TR_CAPTURE_BACKEND_PORTAL) {
+        bool want_virtual = !cap->window_only && tr_portal_virtual_is_id(cap->display_id);
         uint32_t req_w = 0u, req_h = 0u;
         tr_display_t outputs[16];
-        int output_count = tr_capture_list_displays(outputs, 16);
+        int output_count = cap->window_only ? 0 : tr_capture_list_displays(outputs, 16);
         tr_portal_startup_t startup = {.cancel = cancel};
-        tr_portal_session_t *ps = want_virtual
+        tr_portal_session_t *ps = cap->window_only ? tr_portal_session_open_window(atomic_load(&cap->show_cursor), &startup) : want_virtual
             ? tr_portal_virtual_acquire(&req_w, &req_h)
             : tr_portal_physical_acquire(atomic_load(&cap->show_cursor), outputs, output_count, &startup);
         if (!ps) {
@@ -486,13 +494,13 @@ int tr_capture_start_cancellable(tr_capture_t *cap, const atomic_bool *cancel) {
             atomic_store(&cap->active, false);
             return -1;
         }
-        cap->portal_node_id = want_virtual ? tr_portal_session_stream_node_id(ps)
+        cap->portal_node_id = (want_virtual || cap->window_only) ? tr_portal_session_stream_node_id(ps)
             : tr_portal_session_display_node(ps, cap->display_id, sizeof(cap->display_id));
         tr_capture_pw_t *pw = tr_capture_pw_create_ex(
             ps, cap->portal_node_id, req_w, req_h, atomic_load(&cap->target_fps), atomic_load(&cap->dmabuf_disabled),
             atomic_load(&cap->show_cursor), on_portal_frame, cap);
         if (!pw) {
-            if (!want_virtual) {
+            if (!want_virtual && !cap->window_only) {
                 tr_portal_physical_release(ps);
             }
             tr_portal_session_unref(ps);
@@ -529,7 +537,7 @@ void tr_capture_stop(tr_capture_t *cap) {
             cap->pw_cap = NULL;
         }
         if (cap->portal_session) {
-            if (!cap->portal_is_virtual) {
+            if (!cap->portal_is_virtual && !cap->window_only) {
                 tr_portal_physical_release(cap->portal_session);
             }
             tr_portal_session_unref(cap->portal_session);

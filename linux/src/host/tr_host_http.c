@@ -559,7 +559,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         return;
     }
 
-    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/offer") == 0) {
+    if (strcmp(req->method, "POST") == 0 && (strcmp(req->path, "/api/offer") == 0 || strcmp(req->path, "/api/window-offer") == 0)) {
         tr_host_handle_offer(host, conn, req, is_direct_req, direct_auth_gen);
         return;
     }
@@ -567,6 +567,31 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     if (strncmp(req->path, "/api/sessions/", 14) == 0) {
         tr_host_handle_session_routes(host, conn, req, is_direct_req);
         return;
+    }
+
+    /* Standalone clipboard/file/drop routes predate scoped sessions. Do not
+       serve them to an owner currently using the view-only window viewer. */
+    bool outside_window = strcmp(req->path, "/api/drop-target") == 0 ||
+        strcmp(req->path, "/api/clipboard") == 0 || strncmp(req->path, "/api/files/", 11) == 0 ||
+        (strcmp(req->method, "GET") != 0 &&
+         (strcmp(req->path, "/api/displays") == 0 || strncmp(req->path, "/api/displays/", 14) == 0));
+    if (outside_window) {
+        char owner[64];
+        tr_host_get_caller_ip(host, req, is_direct_req, owner, sizeof(owner));
+        bool window_only = false;
+        pthread_mutex_lock(&host->mu);
+        for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+            tr_session_t *s = host->sessions[i];
+            if (s && s->window_only && strcmp(s->owner, owner) == 0) {
+                window_only = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&host->mu);
+        if (window_only) {
+            tailhttp_send_error(conn, 403, "Window capture is view-only", NULL, false);
+            return;
+        }
     }
 
     if (strcmp(req->path, "/api/displays") == 0 || strncmp(req->path, "/api/displays/", 14) == 0) {
