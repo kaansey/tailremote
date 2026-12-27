@@ -140,6 +140,11 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
             tailhttp_send_error(conn, 400, "Window offer requires windowId portal only", NULL, false);
             return;
         }
+        if (tr_jv_bool(tr_jv_get(body, "audio"), false)) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 400, "Audio is not available in a window session", NULL, false);
+            return;
+        }
         if (!tr_portal_supports_window()) {
             tr_json_free(body);
             tailhttp_send_error(conn, 409, "Window capture unavailable", NULL, false);
@@ -172,7 +177,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     }
     bool want_hdr = !window_only && tr_jv_bool(tr_jv_get(body, "hdr"), false);
     bool want_audio = !window_only && tr_jv_bool(tr_jv_get(body, "audio"), false);
-    bool show_cursor = tr_jv_bool(tr_jv_get(body, "showCursor"), false);
+    bool show_cursor = !window_only && tr_jv_bool(tr_jv_get(body, "showCursor"), false);
     bool switch_direction = !window_only && tr_jv_bool(tr_jv_get(body, "switchDirection"), false);
     char client_id[65] = {0};
     const char *raw_cid = tr_jv_str(tr_jv_get(body, "clientId"), NULL);
@@ -434,6 +439,12 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
 
     tailrtc_stats_t rstats;
     tailrtc_get_stats(s->rtc, &rstats);
+    if (window_only && rstats.audio_enabled) {
+        tr_host_teardown_session_resources(s);
+        release_pending_offer(host, offer_id);
+        tailhttp_send_error(conn, 400, "Window offers must be video-only", NULL, false);
+        return;
+    }
     s->codec = (rstats.negotiated_codec == TAILRTC_CODEC_H265) ? TR_CODEC_HEVC : TR_CODEC_H264;
     s->hdr_requested = want_hdr && s->codec == TR_CODEC_HEVC && rstats.negotiated_h265_profile_id == 2;
     s->capture_limits = (s->codec == TR_CODEC_HEVC)

@@ -270,8 +270,9 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!generateId(key, &idErr)) return replyError(res, idErr, 400);
         auto owner = ownerOf(r);
         if (windowMode) {
-            if (!offer["windowId"].isString() || offer.str("windowId").empty() || offer["displayID"])
+            if (!offer["windowId"].isString() || offer.str("windowId").empty() || offer["displayID"] || offer["displayId"])
                 return replyError(res, "Select a window", 400);
+            if (offer.boolean("audio", false)) return replyError(res, "Window offers must be video-only", 400);
         } else if (offer["windowId"] || !offer["displayID"].isString()) {
             return replyError(res, "Missing displayID or invalid window selection", 400);
         }

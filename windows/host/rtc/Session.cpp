@@ -348,6 +348,10 @@ bool Session::answer(const std::string& offer, const std::vector<std::string>& h
 
         tailrtc_stats_t st{};
         tailrtc_get_stats(transport_, &st);
+        if (windowViewOnly_ && st.audio_enabled) {
+            errOut = "Window offers must be video-only";
+            return false;
+        }
         negotiatedCodec_ = st.negotiated_codec;
         const VideoCodec encCodec = (negotiatedCodec_ == TAILRTC_CODEC_H265) ? VideoCodec::H265 : VideoCodec::H264;
         const H264Profile h264Profile = h264ProfileFromLevelId(st.negotiated_profile_level_id);
